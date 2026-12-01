@@ -1,0 +1,147 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/coder/websocket"
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+func nonce() string {
+	var b [16]byte
+	if _, e := rand.Read(b[:]); e != nil {
+		panic(e)
+	}
+	return hex.EncodeToString(b[:])
+}
+func integer(n protowire.Number, v uint64) []byte {
+	return protowire.AppendVarint(protowire.AppendTag(nil, n, protowire.VarintType), v)
+}
+func field(n protowire.Number, b []byte) []byte {
+	return protowire.AppendBytes(protowire.AppendTag(nil, n, protowire.BytesType), b)
+}
+func str(n protowire.Number, s string) []byte { return field(n, []byte(s)) }
+func join(parts ...[]byte) []byte {
+	var b []byte
+	for _, p := range parts {
+		b = append(b, p...)
+	}
+	return b
+}
+func request(id string, event uint64) []byte { return join(field(1, str(6, id)), integer(2, event)) }
+func response(b []byte) (event uint64, data []byte, subtitle string, err error) {
+	for len(b) > 0 {
+		n, t, k := protowire.ConsumeTag(b)
+		if k < 0 {
+			return 0, nil, "", protowire.ParseError(k)
+		}
+		b = b[k:]
+		size := protowire.ConsumeFieldValue(n, t, b)
+		if size < 0 {
+			return 0, nil, "", protowire.ParseError(size)
+		}
+		if n == 2 && t == protowire.VarintType {
+			event, _ = protowire.ConsumeVarint(b)
+		}
+		if t == protowire.BytesType {
+			v, _ := protowire.ConsumeBytes(b)
+			if n == 3 {
+				data = v
+			}
+			if n == 4 {
+				subtitle = string(v)
+			}
+		}
+		b = b[size:]
+	}
+	return
+}
+
+type speech struct {
+	conn  *websocket.Conn
+	id    string
+	input chan []byte
+}
+
+func openSpeech(ctx context.Context, key, from, to string) (*speech, error) {
+	timeout, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	h := http.Header{}
+	h.Set("X-Api-Key", key)
+	h.Set("X-Api-Resource-Id", "volc.service_type.10053")
+	c, r, e := websocket.Dial(timeout, "wss://openspeech.bytedance.com/api/v4/ast/v2/translate", &websocket.DialOptions{HTTPHeader: h})
+	if e != nil {
+		if r != nil {
+			return nil, fmt.Errorf("火山引擎 HTTP %d", r.StatusCode)
+		}
+		return nil, errors.New("连接火山引擎失败")
+	}
+	s := &speech{c, nonce(), make(chan []byte, 48)}
+	opts := join(str(1, "s2s"), str(2, from), str(3, to))
+	if to == "zh" {
+		opts = join(opts, str(4, "zh_female_vv_uranus_bigtts"), str(8, "seed-tts-2.0"))
+	}
+	init := join(request(s.id, 100), field(4, join(str(4, "wav"), str(5, "raw"), integer(7, 16000), integer(8, 16), integer(9, 1))), field(5, join(str(4, "pcm"), integer(7, 16000))), field(6, opts))
+	if e = c.Write(timeout, websocket.MessageBinary, init); e == nil {
+		var b []byte
+		_, b, e = c.Read(timeout)
+		if e == nil {
+			ev, _, _, parse := response(b)
+			if parse != nil || ev != 150 {
+				e = fmt.Errorf("火山引擎未确认会话（事件 %d）", ev)
+			}
+		}
+	}
+	if e != nil {
+		c.CloseNow()
+		return nil, e
+	}
+	c.SetReadLimit(8 << 20)
+	return s, nil
+}
+func (s *speech) run(ctx context.Context, audio func([]byte), caption func(string), fail func()) {
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case b := <-s.input:
+				if s.conn.Write(ctx, websocket.MessageBinary, join(request(s.id, 200), field(4, field(14, b)))) != nil {
+					fail()
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		for {
+			_, b, e := s.conn.Read(ctx)
+			if e != nil {
+				fail()
+				return
+			}
+			ev, d, t, e := response(b)
+			if e != nil {
+				fail()
+				return
+			}
+			switch ev {
+			case 352:
+				if len(d)%2 == 0 {
+					audio(d)
+				}
+			case 655:
+				caption(t)
+			case 51, 151, 152, 153:
+				fail()
+				return
+			}
+		}
+	}()
+}
