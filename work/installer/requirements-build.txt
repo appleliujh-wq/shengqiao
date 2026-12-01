@@ -1,0 +1,18 @@
+-r ../call-interpreter/requirements.txt
+
+# Tested CPython 3.13 x64 Windows wheels used for the 1.9.3 distribution.
+altgraph==0.17.5
+cffi==2.1.1
+numpy==2.5.5
+packaging==26.3
+pefile==2024.8.26
+protobuf==6.33.6
+pycparser==3.12
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+pywin32-ctypes==0.2.3
+setuptools==84.2.1
+sherpa-onnx==2.0.3
+sherpa-onnx-core==2.0.3
+sounddevice==0.5.6
+websockets==16.1.1

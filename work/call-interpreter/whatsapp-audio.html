@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>声桥 · 启用浏览器声音</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-content: center; padding: 24px;
+    background: #f5f4ef; color: #183c35; font: 17px/1.6 "Microsoft YaHei UI", system-ui, sans-serif; }
+  main { width: min(100%, 34rem); padding: clamp(24px, 5vw, 48px); border: 1px solid #ccd8cc; background: #fff; }
+  h1 { margin: 0; font-size: clamp(24px, 4vw, 34px); }
+  p { margin: 14px 0 22px; }
+  button { padding: 10px 25px; background: #17483c; color: #fff; border: 0; font: inherit; cursor: pointer; }
+  button:focus-visible { outline: 3px solid #187d70; outline-offset: 3px; }
+</style>
+<main>
+  <h1>启用浏览器声音</h1>
+  <p id="status" role="status">点一下，让 Windows 识别这个浏览器的音频设备。可以戴着耳机操作。</p>
+  <button type="button" id="start">启用声音</button>
+</main>
+<script>
+  const status = document.querySelector("#status");
+  const button = document.querySelector("#start");
+  let context, tone, started = false;
+
+  async function activate() {
+    try {
+      if (!context || context.state === "closed") context = new AudioContext();
+      await context.resume();
+      if (started || context.state !== "running") return;
+      started = true;
+      button.hidden = true;
+      const gain = context.createGain();
+      gain.gain.value = 0.0003;
+      tone = context.createOscillator();
+      tone.frequency.value = 250;
+      tone.connect(gain).connect(context.destination);
+      tone.start();
+      tone.stop(context.currentTime + 25);
+      status.textContent = "浏览器的音频已启动。请切回声桥查看配置结果，看到设备已就绪后就可以关闭此页。";
+      tone.onended = () => {
+        context.close();
+        started = false;
+        status.textContent = "本次声音检测已结束。请切回声桥查看结果。如果仍提示启用声音，可以再试一次。";
+        button.textContent = "再次启用";
+        button.hidden = false;
+      };
+    } catch {
+      status.textContent = "请允许此页播放声音，然后点「启用声音」。";
+      button.hidden = false;
+    }
+  }
+  button.addEventListener("click", activate);
+  activate();
+</script>
+</html>

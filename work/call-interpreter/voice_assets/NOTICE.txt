@@ -1,0 +1,19 @@
+Offline speaker verification model and runtime
+
+The bundled CAM++ checkpoint is the 3D-Speaker team's 16 kHz Chinese
+speaker verification model, distributed under Apache License 2.0.
+Model card: https://www.modelscope.cn/models/iic/speech_campplus_sv_zh-cn_16k-common
+Project: https://github.com/modelscope/3D-Speaker
+
+The ONNX conversion was provided by sherpa-onnx and is included unchanged.
+Release: https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models
+File: 3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx
+SHA-256: e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25
+
+The CPU inference library is sherpa-onnx 2.0.3, Apache License 2.0.
+Project: https://github.com/k2-fsa/sherpa-onnx
+See LICENSE-sherpa-onnx.txt for the sherpa-onnx license.
+
+Microsoft ONNX Runtime is distributed under the MIT License. Its license
+and third-party notices are included alongside this notice.
+Project: https://github.com/microsoft/onnxruntime

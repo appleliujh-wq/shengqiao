@@ -1,0 +1,5 @@
+numpy>=1.26,<3
+sounddevice>=0.5.1,<0.6
+websockets>=15,<17
+protobuf>=6.31.1,<7
+sherpa-onnx==2.0.3

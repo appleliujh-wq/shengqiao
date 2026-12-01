@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>声桥使用说明 · 双向通话翻译</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.7 "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; color: #19382d; background: #f3f6f2; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    header { background: #183c32; color: #fff; }
+    .wrap { max-width: 850px; margin: auto; padding: 30px 34px; }
+    header .wrap { padding-block: 38px 30px; }
+    h1, h2, h3 { line-height: 1.35; }
+    h1 { font-size: 2.2rem; margin: 0 0 9px; }
+    header p { color: #cee4d8; margin: 0; }
+    nav { display: flex; flex-wrap: wrap; gap: 5px 20px; margin-top: 18px; }
+    nav a { color: #b9efd1; }
+    main { margin-block: 0 40px; }
+    section { padding: 4px 0 18px; border-bottom: 1px solid #cbdbd0; }
+    h2 { font-size: 1.35rem; margin: 16px 0 12px; }
+    h3 { font-size: 1rem; margin: 19px 0 4px; }
+    p, ol, ul { margin: 7px 0; }
+    li { margin-bottom: 6px; }
+    ol, ul { padding-left: 1.6em; }
+    a { color: #145b41; text-underline-offset: 3px; }
+    table { width: 100%; border-collapse: collapse; margin: 8px 0 14px; background: #fff; }
+    th, td { padding: 8px 12px; border-bottom: 1px solid #d6e2da; text-align: left; vertical-align: top; }
+    th { background: #e5eee7; }
+    td:first-child { width: 31%; }
+    @media (max-width: 620px) { .wrap { padding: 18px; } header .wrap { padding-block: 26px; } h1 { font-size: 1.75rem; } th, td { padding: 8px; } }
+    @media print { :root, header, th { background: white; } header, header p { color: #19382d; } nav { display: none; } .wrap, header .wrap { padding: 0; max-width: none; } section { break-inside: avoid; } }
+  </style>
+</head>
+<body>
+<header><div class="wrap">
+  <h1>声桥使用说明</h1>
+  <p>你说普通话，对方听到所选语言。对方用该语言回答，你在耳机里听到中文。</p>
+  <nav aria-label="说明目录">
+    <a href="#service">服务与音色</a><a href="#audio">音频设备</a><a href="#speaker">我的声音</a><a href="#channels">通话方式</a><a href="#alibaba">阿里巴巴国际站</a><a href="#call">实时通话</a><a href="#quota">AI 额度</a><a href="#troubleshoot">排查声音问题</a>
+  </nav>
+</div></header>
+<main class="wrap">
+  <section id="service">
+    <h2>首次打开与连接服务</h2>
+    <ol>
+      <li>给同事发送 <strong>CallInterpreter-Setup-1.9.3-x64.exe</strong> 即可。适用于 Windows 10/11 x64，自带程序运行环境、声纹模型和 Voicemeeter Banana 虚拟声卡。同事接好耳麦，双击安装包，在 Windows 管理员权限提示中选择“是”。公司电脑如需管理员凭据，请让 IT 协助这一步。</li>
+      <li>安装程序检查声卡并按需安装。若提示重启，请保存工作，重启并登录原 Windows 账户。声桥通常会自动打开一次，也可以双击桌面的“中西双向通话翻译”。</li>
+      <li>第一次打开声桥，选<strong>跟着教程</strong>可以边看边操作，也可以选<strong>跳过</strong>直接使用。完成或跳过后，下次打开会直接进入软件。以后想再练一遍，点左侧<strong>新手教程</strong>。</li>
+      <li>在<strong>连接设置 → 服务与音色</strong>选择翻译服务并输入对应的 API Key。使用火山引擎时，请选“火山引擎 · 豆包同声传译 2.0”，填写已开通同声传译的豆包语音项目密钥。使用 OpenAI 时，请填写该服务的 API Key。</li>
+      <li>如需下次自动填入，请勾选<strong>在这台电脑记住 API Key</strong>，点<strong>保存</strong>。声桥通过当前 Windows 用户的凭据管理器分别保存各服务的密钥，重新打开或升级后都可继续使用。换 Key 后请再点<strong>保存</strong>。取消勾选会删除该服务已保存的副本。</li>
+      <li>使用豆包时，音色 ID 留空即可用当下的说话声生成客户所选语言的译音。如已在“声音复刻 2.0”注册自己的声音，且该音色支持所选语言，可填入对应 ID。你在耳机里听到的中文使用预设普通话音色。</li>
+    </ol>
+    <p>Voicemeeter Banana 由 VB-Audio 提供，采用捐助软件模式，欢迎支持。公司专业使用时请按实际部署数量购买许可。<a href="https://www.voicemeeter.com/">Voicemeeter 官网</a> · <a href="https://vb-audio.com/Services/licensing.htm">企业许可和分发说明</a></p>
+    <p>填好 Key 后，在<strong>服务与音色</strong>点<strong>测试连接</strong>，查看翻译服务是否接受当前密钥、客户语言和音色设置。声桥会请求中文译给客户、客户语音译成中文的两个会话，收到确认后关闭。测试不使用麦克风，也不会拨号。看到两路均已连接的结果后，再到<strong>通话方式</strong>测试本机音频线路。若测试失败，按结果提示检查后重试。</p>
+    <p>如果原来使用 1.9.0 或更早版本，手动输入的 Key 只保留在当次运行的窗口。升级后请重新输入一次并保存。1.9.1 起已保存的 Key 会自动填入，未勾选记住的 Key 仅在当前窗口使用。</p>
+    <p><a href="https://docs.volcengine.com/docs/doubao-voice/console-guidance?lang=zh">豆包语音开通指南</a> · <a href="https://console.volcengine.com/speech/new/setting/apikeys">API Key 管理</a> · <a href="https://docs.volcengine.com/docs/doubao-voice/sound-replica-api-v3?lang=zh">注册音色</a></p>
+  </section>
+  <section id="audio">
+    <h2>连接耳机和通话软件</h2>
+    <p>戴上耳机，打开<strong>连接设置 → 音频设备</strong>。声桥需要四个设备，分别处理去程和回程的声音。插拔设备后可点<strong>刷新设备</strong>。</p>
+    <table>
+      <thead><tr><th scope="col">声桥中的用途</th><th scope="col">选择的设备</th></tr></thead>
+      <tbody>
+        <tr><td>收取你的中文</td><td>真实麦克风，如耳机麦克风或电脑内置麦克风</td></tr>
+        <tr><td>发给对方的译音</td><td>Voicemeeter AUX Input</td></tr>
+        <tr><td>收取对方的原声</td><td>Voicemeeter Out B1（旧版名 Voicemeeter Output）</td></tr>
+        <tr><td>听取中文译音</td><td>你的真实耳机</td></tr>
+      </tbody>
+    </table>
+    <p>声桥会为识别到的 WhatsApp 或阿里巴巴国际站通话应用配置设备。使用其他通话软件或排查声音时，可对照以下两项。</p>
+    <table>
+      <thead><tr><th scope="col">通话软件中的选项</th><th scope="col">选择的设备</th></tr></thead>
+      <tbody><tr><td>扬声器</td><td>Voicemeeter Input（VAIO）</td></tr><tr><td>麦克风</td><td>Voicemeeter Out B2（旧版名 Voicemeeter AUX Output）</td></tr></tbody>
+    </table>
+    <h3>在本机测试两条线路</h3>
+    <ol>
+      <li>在左侧<strong>通话方式</strong>里点<strong>测试本机线路</strong>。默认设置会先自动配置声卡，再分别测试 B1、B2 两条线路及有无串音。如果 Banana 正在把其他硬件输入送往通话，请按提示核对需关闭的线路。</li>
+      <li>若要单独检查耳麦，可在<strong>连接设置 → 音频设备</strong>点<strong>测试耳机</strong>，听一声测试音。也可以点<strong>测试通话麦克风</strong>，观察通话软件中麦克风音量条的反应。这些测试可在拨号、输入 API Key 前完成。</li>
+      <li>实际接通后请和对方各说一句，确认两边都能听到译音。</li>
+    </ol>
+  </section>
+  <section id="speaker">
+    <h2>在办公室只翻译自己的声音</h2>
+    <ol>
+      <li>在家找个安静的地方，用 iPhone 的<strong>语音备忘录</strong>录 15–20 秒自己的说话声。用平时打电话的语气说几句完整的话，把录音文件传到办公室电脑上。</li>
+      <li>打开<strong>连接设置 → 我的声音 → 导入录音文件</strong>，选择 M4A、WAV 或 MP3。声桥在本机生成声纹，原始录音仍在你选择的位置。如果要用电脑现场录入，也可以点<strong>录入我的声音</strong>，用耳麦独自朗读约 10 秒。</li>
+      <li>成功后，确认<strong>只翻译我的声音</strong>已勾选。在<strong>音频设备</strong>确认“我的麦克风”是你戴着的耳麦，再开始翻译。</li>
+      <li>试打时，请同事先单独说一句，再由你单独说一句，请朋友确认听到了哪一句。客户说的话照常译成中文。</li>
+    </ol>
+    <p>录入和筛选在本机完成，声桥只保存声纹特征。你可以在此页重新录入或删除声纹。筛选会给你发给客户的语音增加短暂延迟。两个人同时说话时仍可能混入同事的话，短句也可能被漏掉。</p>
+  </section>
+  <section id="channels">
+    <h2>选择通话方式</h2>
+    <p>耳机和麦克风接到电脑即可，有线耳机也可以。语音通过电脑联网传送，无需在电脑上插 SIM 卡、配对手机蓝牙或开启 Apple 实时翻译。</p>
+    <h3>对方使用 WhatsApp</h3>
+    <ol>
+      <li>选<strong>通话方式 → WhatsApp → 打开 WhatsApp</strong>。首次关联时，在 iPhone 的 WhatsApp 里打开“设置 → 已关联设备 → 关联设备”，扫描电脑上的二维码。电脑询问麦克风权限时点<strong>允许</strong>。如果网页没有语音通话按钮，可以使用已关联的 WhatsApp Windows 版。</li>
+      <li>将 WhatsApp 聊天页切到前台。声桥会识别通话浏览器或桌面版，在<strong>自动配置通话设备</strong>中显示状态。Windows 有时在首次播放声音后才显示浏览器。如果出现<strong>启用浏览器声音</strong>，点它打开本机测试页。如果浏览器拦截自动播放，再点测试页里的<strong>启用声音</strong>。声桥会自动重试，你也可以返回 WhatsApp 聊天页后点<strong>重新检测</strong>。同一浏览器的标签页共用音频设置，通话时请暂停其他音视频。</li>
+      <li>点<strong>测试本机线路</strong>。通过后回到<strong>实时通话</strong>点<strong>开始翻译</strong>，再在电脑 WhatsApp 发起语音通话。接通后双方各说一句，确认都听到了译音。结束时在 WhatsApp 挂断，再回声桥结束翻译。</li>
+    </ol>
+    <p>若自动配置失败，可点<strong>打开混合器</strong>，只在当前 WhatsApp 或通话浏览器那一行选扬声器 <strong>Voicemeeter Input</strong>、麦克风 <strong>Voicemeeter Out B2</strong>。若 WhatsApp 内部已经手动指定另一只耳麦，可将该项切回<strong>默认</strong>，再接通测试。</p>
+    <p>WhatsApp 语音通话走互联网，可能产生网络流量费。声桥使用的云端翻译另行计费。<a href="https://faq.whatsapp.com/1317564962315842">关联设备</a> · <a href="https://faq.whatsapp.com/1153602608602452/?cms_platform=web">网页语音通话</a></p>
+    <h3 id="alibaba">阿里巴巴国际站客户</h3>
+    <ol>
+      <li>在声桥选<strong>通话方式 → 阿里巴巴国际站</strong>。切到已登录的客户聊天，或点<strong>打开消息中心</strong>。声桥会记住这台电脑上所选的通话方式。若网页版提示<strong>确认此浏览器</strong>，看到国际站聊天页后再确认。</li>
+      <li>切回声桥看设备状态。若出现<strong>启用浏览器声音</strong>，点它并按页面提示操作。若桌面客户端提示等待声音，可在国际站里播放一段带声音的语音或视频，等声桥重新检测。如果平台申请麦克风权限，请点<strong>允许</strong>。使用网页版时，同一浏览器的其他标签页共用这组音频设备，通话时请暂停其他音视频。</li>
+      <li>点<strong>测试本机线路</strong>。测试通过后回到<strong>实时通话</strong>，选好<strong>客户语言</strong>并点<strong>开始翻译</strong>，等翻译线路就绪。</li>
+      <li>回到国际站聊天窗口，点客户会话右上角的<strong>电话图标</strong>。正式联系客户前，可以先和同事试通一次。你说普通话，请对方确认听到了所选语言，再请对方用该语言说一句，你应在耳机里听到中文。结束时先在国际站挂断，再回声桥点<strong>结束翻译</strong>。</li>
+    </ol>
+    <p>如果接通后有一路听不到，且国际站通话窗口提供设备选项，可将麦克风和扬声器设为<strong>默认</strong>，沿用声桥的配置。若要手动指定，麦克风选<strong>Voicemeeter Out B2</strong>，扬声器选<strong>Voicemeeter Input</strong>。本机线路测试检查两条虚拟声卡线路，首次通话时请和对方各确认一次译音。</p>
+    <h3>对方使用普通手机或座机</h3>
+    <ol>
+      <li>选<strong>通话方式 → 普通电话 → 打开 MicroSIP</strong>。如果这台电脑尚未准备好专用电话软件，声桥会从 MicroSIP 官网下载便携版。可先完成设置，国际号码框可留空。</li>
+      <li>准备一个支持国际电话外呼的 SIP 账户，并确认其计费方式或预付余额。在 MicroSIP 的菜单中添加账户，输入运营商给你的 SIP 服务器、用户名和密码，等待注册成功。声桥不保存你的 SIP 密码。若使用 Localphone，可在其 Internet Phone 页面查找 SIP 登录资料。</li>
+      <li>在 MicroSIP 的音频设置中选 <strong>Voicemeeter Out B2</strong> 为麦克风、<strong>Voicemeeter Input</strong> 为扬声器。点“测试本机线路”，然后在“实时通话”启动翻译。</li>
+      <li>要呼叫时，回到“普通电话”，输入带国家代码的完整国际号码。秘鲁手机填写 <strong>+51</strong> 后接以 9 开头的九位号码，座机填写 <strong>+51</strong> 后接含区号的八位号码。点<strong>拨打普通电话</strong>，核对号码及运营商资费后再次确认，MicroSIP 才发起外呼。通话后先在 MicroSIP 挂断，再回声桥结束翻译。</li>
+    </ol>
+    <p>普通电话由 SIP 运营商按你的方案收费。预付线路由你向运营商充值，秘鲁手机和座机的每分钟费率可能不同。翻译费用由所选翻译服务商另外收取。<a href="https://www.microsip.org/downloads">MicroSIP 官方下载</a> · <a href="https://www.microsip.org/help">MicroSIP 账户设置</a> · <a href="https://www.localphone.com/help/voip">Localphone 的 SIP 设置</a> · <a href="https://www.localphone.com/call/peru">Localphone 秘鲁费率</a></p>
+  </section>
+  <section id="call">
+    <h2>实时通话与双向字幕</h2>
+    <ol>
+      <li>先完成所选通话方式的设置，并告诉对方本次通话会使用实时语音翻译。声桥会将双方音频发送给你选择的翻译服务商。</li>
+      <li>回到<strong>实时通话</strong>，在顶部<strong>客户语言</strong>中选择对方使用的语言，再点<strong>开始翻译</strong>。豆包同声传译可选西班牙语、英语、越南语、俄语或法语。如果主按钮显示“连接设置”，点它补齐服务密钥和音频设备，再回到实时通话。</li>
+      <li>待两条翻译线路就绪，在 WhatsApp、阿里巴巴国际站或“普通电话”页面发起呼叫。对方接听后即可自然说话。“客户听到的译音”显示发给对方的外语字幕，“我听到的译音”显示你听到的中文字幕。例如，选择西班牙语后，对方说“Hola”，你会听到“你好”。</li>
+      <li>连接过程中可点<strong>取消连接</strong>。结束通话时，在相应的通话窗口挂断，再回声桥点<strong>结束翻译</strong>断开两条云端翻译连接。下次如果换了客户，点选新的<strong>客户语言</strong>后再开始翻译。</li>
+    </ol>
+  </section>
+  <section id="quota">
+    <h2>查看火山引擎的剩余额度</h2>
+    <ol>
+      <li>在<strong>实时通话</strong>页点“对话字幕”右侧的额度入口，或打开<strong>连接设置 → AI 额度</strong>。额度查询是可选功能，打电话和测试翻译连接只需在<strong>服务与音色</strong>填写翻译 API Key。只想核对一次额度，可以点<strong>官方控制台</strong>，登录后查看。<a href="https://console.volcengine.com/speech/new/setting/activate?ResourceID=volc.service_type.10053&amp;projectName=default">同传资源管理</a></li>
+      <li>要在声桥里自动查看，先选<strong>同传资源包</strong>，填写开通豆包同传的<strong>项目</strong>，默认是 <code>default</code>。点<strong>获取查询密钥</strong>，使用有语音资源包只读权限的 IAM 用户，在声桥填写该用户的 Access Key ID 和 Secret Access Key，再点<strong>刷新额度</strong>。通话使用的豆包语音 API Key 继续填在“服务与音色”中。查询密钥仅在本次运行期间使用。<a href="https://docs.volcengine.com/docs/DoubaoVoice/ResourcePacksStatus-effectpackagestatusinformation?lang=zh">资源包查询接口</a></li>
+      <li>首次查询成功后，声桥每 60 秒向火山引擎查询一次，并显示上次成功同步的时间。你也可以手动刷新。按页面标明的单位看资源包余量。如果该项目下没有可用同传包时，可以去控制台核对试用状态和按量计费设置。</li>
+      <li>要查看还能花多少钱，把<strong>查询内容</strong>切换为<strong>账户可用余额</strong>，再点<strong>刷新额度</strong>。此项查询需要 IAM 用户拥有费用中心账户余额的只读权限。金额覆盖火山账户，包含其他云服务的影响。火山后付费账单可能延后出账。<a href="https://console.volcengine.com/finance/account-overview">费用中心账户总览</a> · <a href="https://docs.volcengine.com/docs/billing-center/query-balance-acct-query-user-account-balance-information?lang=zh">余额查询接口</a></li>
+    </ol>
+    <p>通话期间，还可以分别查看“发给客户”和“播到耳机”两条线路最近一次收到的原始 Token 用量回执。回执随同传服务下发而更新。核对剩余资源包和费用时，请查看上方的账户查询结果及其同步时间。<a href="https://docs.volcengine.com/docs/doubao-voice/simultaneous-interpretation?lang=zh">同传回执字段</a> · <a href="https://docs.volcengine.com/docs/doubao-voice/billing-instructions?lang=zh">火山引擎计费说明</a></p>
+  </section>
+  <section id="troubleshoot">
+    <h2>排查声音问题</h2>
+    <ul>
+      <li><strong>某一路输入音量没有反应。</strong>说中文时，检查声桥所选的真实麦克风。对方说话时，检查通话软件的扬声器是否为 Voicemeeter Input，以及声桥接收对方原声的设备是否为 Out B1。</li>
+      <li><strong>译音音量有反应，但听不到。</strong>对方听不到时，核对通话软件的麦克风设置、静音状态，再测试通话麦克风。自己听不到时，检查真实耳机的选择和音量，再测试耳机。</li>
+      <li><strong>有回声或双方听到原声。</strong>手动配置 Banana 时，VAIO 通道只送入 B1，AUX 通道只送入 B2，硬件输入关闭 B1 和 B2。使用自定义混音时，可取消“开始时配置声卡”。如耳机被占用，可在 Banana 的 A1 选择该耳机的 MME 版本。</li>
+      <li><strong>找不到虚拟设备。</strong>首次安装声卡后先重启电脑，再点“刷新设备”。如果设备仍缺失，重新运行安装程序可检查声卡组件。</li>
+    </ul>
+  </section>
+  <section>
+    <h2>卸载与虚拟声卡</h2>
+    <p>可在 Windows 已安装应用中卸载“声桥 · 双向通话翻译”。Voicemeeter Banana 是由 VB-Audio 提供的系统共享声卡，可单独管理。用于客户业务等专业用途时，请查阅厂商许可。</p>
+    <p><a href="https://www.voicemeeter.com/">Voicemeeter 官网</a> · <a href="https://vb-audio.com/Services/licensing.htm">许可和捐助</a></p>
+  </section>
+</main>
+</body>
+</html>
