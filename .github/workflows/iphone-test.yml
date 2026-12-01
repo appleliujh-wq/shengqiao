@@ -1,0 +1,27 @@
+name: Build iPhone test
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/iphone-test.yml'
+permissions:
+  contents: read
+jobs:
+  iphone:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: ios/go.sum
+      - run: go test -mod=readonly ./...
+        working-directory: ios
+      - run: bash ios/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Shengqiao-iPhone-test
+          path: Shengqiao-iPhone-test.ipa
+          if-no-files-found: error
