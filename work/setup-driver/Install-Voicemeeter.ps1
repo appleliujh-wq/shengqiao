@@ -3,6 +3,9 @@
 param([switch]$VerifyPackageOnly)
 
 $ErrorActionPreference = 'Stop'
+# Setup can be launched from PowerShell 7 with a module path that omits
+# Windows PowerShell 5.1's own Utility and CimCmdlets modules.
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 $archiveName = 'VoicemeeterSetup_v2130.zip'
 $archiveSha256 = 'EE8B1F6CD4728233C8AE52897128C9AF02367C091B88F55A1996D424E04D3965'
 $installerSha256 = '87C6056CB1078FBBE2EEE19FB3FE545CDFC7F2DA2B967BDC77122733ABED9EC8'

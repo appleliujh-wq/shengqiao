@@ -124,7 +124,7 @@ begin
         Params := Params + ' -VerifyPackageOnly';
         Log('Audio prerequisite: verifying embedded package only (/NODRIVER).');
       end;
-      if not Exec(ShellPath, Params, ScriptDir, SW_HIDE, ewWaitUntilTerminated, ExitCode) then begin
+      if not ExecAndLogOutput(ShellPath, Params, ScriptDir, SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) then begin
         Result := '无法启动虚拟声卡安装程序。' + #13#10 + SysErrorMessage(ExitCode);
         Exit;
       end;
