@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -222,11 +221,41 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 	var pairing bool
 	var pairMu sync.Mutex
 	notify("status", "请连接 WhatsApp 测试号")
+	type message struct {
+		typ  websocket.MessageType
+		body []byte
+	}
+	incoming := make(chan message, 8)
+	go func() {
+		defer cancel()
+		for {
+			typ, b, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			if typ == websocket.MessageText {
+				var control struct{ Cmd string }
+				if json.Unmarshal(b, &control) == nil && control.Cmd == "end" {
+					notify("ended", "已挂断")
+					return
+				}
+			}
+			select {
+			case incoming <- message{typ, b}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 	for {
-		typ, b, e := ws.Read(ctx)
-		if e != nil {
+		var msg message
+		select {
+		case msg = <-incoming:
+		case <-ctx.Done():
 			return
 		}
+		typ, b := msg.typ, msg.body
+		var e error
 		if typ == websocket.MessageBinary {
 			if len(b) < 2 || call == nil {
 				continue
@@ -323,11 +352,8 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 			c.OnReady(func() { notify("live", "WhatsApp 媒体已接通") })
 			c.OnEnd(func(string) { notify("ended", "通话已结束"); cancel() })
 			notify("dialing", "已发起 WhatsApp 视频呼叫，等待对方接听")
-		case "end":
-			notify("ended", "已挂断")
-			return
 		default:
-			notify("error", fmt.Sprintf("不支持的操作"))
+			notify("error", "不支持的操作")
 		}
 	}
 }
