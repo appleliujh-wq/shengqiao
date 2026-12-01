@@ -14,6 +14,7 @@
 <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 <key>UIDeviceFamily</key><array><integer>1</integer></array>
 <key>UILaunchScreen</key><dict/>
+<key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/><key>UISceneConfigurations</key><dict/></dict>
 <key>NSCameraUsageDescription</key><string>使用后置摄像头向 WhatsApp 测试联系人展示现场画面。</string>
 <key>NSMicrophoneUsageDescription</key><string>将自己的语音实时翻译给本次通话的对方。</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>

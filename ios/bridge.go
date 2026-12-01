@@ -220,7 +220,11 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 	}()
 	var pairing bool
 	var pairMu sync.Mutex
-	notify("status", "请连接 WhatsApp 测试号")
+	if h.wa.IsConnected() && h.wa.IsLoggedIn() {
+		notify("linked", "测试号已连接")
+	} else {
+		notify("status", "请连接 WhatsApp 测试号")
+	}
 	type message struct {
 		typ  websocket.MessageType
 		body []byte

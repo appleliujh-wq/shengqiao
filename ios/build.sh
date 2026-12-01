@@ -23,7 +23,7 @@ go list -mod=readonly -m -f '{{if .Dir}}{{.Path}} {{.Dir}}{{end}}' all | while r
   done
 done
 plutil -lint "$app/Info.plist"
-lipo -verify_arch arm64 "$app/Shengqiao"
+lipo "$app/Shengqiao" -verify_arch arm64
 cd "$build"
 zip -qr "$GITHUB_WORKSPACE/Shengqiao-iPhone-test.ipa" Payload
 unzip -tq "$GITHUB_WORKSPACE/Shengqiao-iPhone-test.ipa"
