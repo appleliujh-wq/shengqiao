@@ -21,6 +21,25 @@ func TestRelayHandshakeErrorKeepsStageAndOmitsAddress(t *testing.T) {
 	}
 }
 
+func TestRelayHandshakeObservationShowsOnlyTheReportedResult(t *testing.T) {
+	for _, tc := range []struct{ marker, want string }{
+		{"dtls-no-write", "未确认发出请求"}, {"dtls-write-error", "发送握手请求时遇到网络错误"},
+		{"dtls-no-reply", "未收到所选中继的回应"}, {"dtls-peer-replied", "收到了所选中继的数据"},
+	} {
+		msg := transportFailureText("relay connect: after 2 attempts: relay connect: dtls handshake: " + tc.marker + ": private-error")
+		if !strings.Contains(msg, tc.want) || !strings.Contains(msg, "两次") ||
+			strings.Contains(msg, tc.marker) || strings.Contains(msg, "private") {
+			t.Errorf("%s: %q", tc.marker, msg)
+		}
+	}
+	for marker, want := range map[string]string{"true": "第二次已改用备用地址", "false": "同一地址尝试两次"} {
+		got := transportFailureText("relay connect: after 2 attempts: alternate=" + marker + ": dtls handshake: dtls-no-reply")
+		if !strings.Contains(got, want) || !strings.Contains(got, "未收到所选中继的回应") {
+			t.Errorf("retry status %s: %q", marker, got)
+		}
+	}
+}
+
 func TestMediaWorkerFailureIsScopedAndRedacted(t *testing.T) {
 	var monitor transportMonitor
 	log := zerolog.New(&monitor).Level(zerolog.WarnLevel)

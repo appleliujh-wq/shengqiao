@@ -25,7 +25,10 @@ def prepare(build: Path) -> None:
     with zipfile.ZipFile(info["Zip"]) as archive:
         archive.extractall(build)
     (build / f"{module}@{version}").rename(target)
-    for name in ("outbound-relay.patch", "relay-context.patch", "relay-apple-address.patch", "relay-retry.patch"):
+    for name in (
+        "outbound-relay.patch", "relay-context.patch", "relay-apple-address.patch",
+        "relay-retry.patch", "relay-candidates.patch", "relay-handshake-result.patch",
+    ):
         patch = ios / "patches" / name
         subprocess.run(["git", "apply", "--no-index", "--unidiff-zero", "-p1", str(patch)],
                        cwd=target, check=True)

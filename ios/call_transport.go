@@ -202,12 +202,28 @@ func transportFailureText(detail string) string {
 			message += "本机未能打开用于通话的网络端口。"
 		case strings.Contains(detail, "dtls handshake:"):
 			message += "与中继的加密握手未完成（DTLS）。"
+			switch {
+			case strings.Contains(detail, "dtls-no-write"):
+				message += "本次握手未确认发出请求。"
+			case strings.Contains(detail, "dtls-write-error"):
+				message += "本机发送握手请求时遇到网络错误。"
+			case strings.Contains(detail, "dtls-no-reply"):
+				message += "本机已发出握手请求，未收到所选中继的回应。"
+			case strings.Contains(detail, "dtls-peer-replied"):
+				message += "本机收到了所选中继的数据，但握手未完成。"
+			}
 		case strings.Contains(detail, "sctp client:"):
 			message += "与中继的媒体传输通道未能建立（SCTP）。"
 		case strings.Contains(detail, "datachannel dial:"):
 			message += "中继上的音视频数据通道未能打开。"
 		}
 		if strings.HasPrefix(detail, "relay connect: after 2 attempts:") {
+			if strings.HasPrefix(detail, "relay connect: after 2 attempts: alternate=true:") {
+				return message + "第二次已改用备用地址。"
+			}
+			if strings.HasPrefix(detail, "relay connect: after 2 attempts: alternate=false:") {
+				return message + "已在同一地址尝试两次。"
+			}
 			return message + "已自动尝试两次。"
 		}
 		return message

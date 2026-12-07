@@ -1,0 +1,185 @@
+--- a/relay/relay.go
++++ b/relay/relay.go
+@@ -143,0 +144 @@
++	var handshake *handshakeTraffic
+@@ -145 +146,3 @@
+-		if cause := ctx.Err(); cause != nil {
++		if stage == "dtls handshake" && handshake != nil {
++			err = handshake.failure(err, ctx.Err())
++		} else if cause := ctx.Err(); cause != nil {
+@@ -182 +185,4 @@
+-	dtlsConn, err := dtls.ClientWithOptions(udp, relayAddr,
++	handshake = &handshakeTraffic{peer: relayAddr}
++	socket := &handshakePacketConn{PacketConn: udp}
++	socket.traffic.Store(handshake)
++	dtlsConn, err := dtls.ClientWithOptions(socket, relayAddr,
+@@ -194,0 +201 @@
++	socket.traffic.Store(nil)
+--- /dev/null
++++ b/relay/handshake_traffic.go
+@@ -0,0 +1,69 @@
++package relay
++
++import (
++	"errors"
++	"net"
++	"sync/atomic"
++)
++
++// Observe only whether a nonempty datagram was written to or returned by
++// this call's endpoint. Socket operations, deadlines and data pass through.
++type handshakePacketConn struct {
++	net.PacketConn
++	traffic atomic.Pointer[handshakeTraffic]
++}
++
++type handshakeTraffic struct {
++	peer        *net.UDPAddr
++	written     atomic.Bool
++	writeFailed atomic.Bool
++	replied     atomic.Bool
++}
++
++func (s *handshakeTraffic) matches(addr net.Addr) bool {
++	p, ok := addr.(*net.UDPAddr)
++	return ok && p != nil && p.Port == s.peer.Port && p.Zone == s.peer.Zone && p.IP.Equal(s.peer.IP)
++}
++
++func (c *handshakePacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
++	n, addr, err := c.PacketConn.ReadFrom(b)
++	if s := c.traffic.Load(); s != nil && n > 0 && s.matches(addr) {
++		s.replied.Store(true)
++	}
++	return n, addr, err
++}
++
++func (c *handshakePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
++	n, err := c.PacketConn.WriteTo(b, addr)
++	if s := c.traffic.Load(); s != nil && s.matches(addr) {
++		if err == nil && n == len(b) && n > 0 {
++			s.written.Store(true)
++		} else if err != nil {
++			s.writeFailed.Store(true)
++		}
++	}
++	return n, err
++}
++
++// Report only a fixed code. The underlying network error can include an IP
++// address; keep it available for errors.Is / errors.As, outside the message.
++type handshakeFailure struct {
++	code  string
++	cause error
++}
++
++func (e *handshakeFailure) Error() string { return e.code }
++func (e *handshakeFailure) Unwrap() error { return e.cause }
++
++func (s *handshakeTraffic) failure(err, contextErr error) error {
++	code := "dtls-no-write"
++	switch {
++	case s.replied.Load():
++		code = "dtls-peer-replied"
++	case s.written.Load():
++		code = "dtls-no-reply"
++	case s.writeFailed.Load():
++		code = "dtls-write-error"
++	}
++	return &handshakeFailure{code, errors.Join(err, contextErr)}
++}
+--- /dev/null
++++ b/relay/handshake_traffic_test.go
+@@ -0,0 +1,93 @@
++package relay
++
++import (
++	"context"
++	"errors"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestShengqiaoHandshakeTraffic(t *testing.T) {
++	for _, test := range []struct {
++		name          string
++		replyFromPeer bool
++		want          string
++	}{
++		{"other socket replies", false, "dtls-no-reply"},
++		{"expected socket replies", true, "dtls-peer-replied"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			socket := func() *net.UDPConn {
++				u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++				if err != nil {
++					t.Fatal(err)
++				}
++				t.Cleanup(func() { u.Close() })
++				return u
++			}
++			peer, other := socket(), socket()
++			ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
++			defer cancel()
++			result := make(chan error, 1)
++			go func() {
++				ch, err := ConnectRelayMediaContext(ctx, peer.LocalAddr().(*net.UDPAddr))
++				if ch != nil {
++					ch.Close()
++				}
++				result <- err
++			}()
++			if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
++				t.Fatal(err)
++			}
++			_, sender, err := peer.ReadFromUDP(make([]byte, 2048))
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			// A simple UDP datagram is enough to distinguish two-way network
++			// traffic from a completed handshake. No simulated DTLS messages.
++			responder := other
++			if test.replyFromPeer {
++				responder = peer
++			}
++			if _, err := responder.WriteToUDP([]byte("local test"), sender); err != nil {
++				t.Fatal(err)
++			}
++			select {
++			case err := <-result:
++				var failure *handshakeFailure
++				if !errors.As(err, &failure) || failure.Error() != test.want {
++					t.Fatalf("unexpected failure: %v", err)
++				}
++			case <-time.After(3 * time.Second):
++				t.Fatal("DTLS setup did not return")
++			}
++		})
++	}
++}
++
++func TestShengqiaoHandshakeFailurePrivacy(t *testing.T) {
++	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321}
++	op := &net.OpError{Op: "write", Net: "udp", Addr: peer, Err: net.ErrClosed}
++	traffic := &handshakeTraffic{peer: peer}
++	if msg := traffic.failure(op, nil).Error(); msg != "dtls-no-write" {
++		t.Fatalf("unexpected stage: %q", msg)
++	}
++	u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: peer.IP})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := u.Close(); err != nil {
++		t.Fatal(err)
++	}
++	wrapped := &handshakePacketConn{PacketConn: u}
++	wrapped.traffic.Store(traffic)
++	if _, err := wrapped.WriteTo([]byte("local test"), peer); err == nil {
++		t.Fatal("closed socket accepted write")
++	}
++	err = traffic.failure(op, context.DeadlineExceeded)
++	if err.Error() != "dtls-write-error" || !errors.Is(err, net.ErrClosed) || !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("unexpected stage or causes: %v", err)
++	}
++}
