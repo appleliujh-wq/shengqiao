@@ -231,17 +231,19 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 	}{"languages", customerLanguages})
 	send(websocket.MessageText, languages)
 	var call *mc.Call
-	var video bool
 	var out, in *speech
 	var probe pendingSpeechTest
 	var progress outboundProgress
 	var deadline <-chan time.Time
+	var mediaUpdate <-chan time.Time
+	var lastMediaEvidence string
 	var reconnectDeadline <-chan time.Time
 	var pendingTranslation <-chan callSpeechDirection
 	var speechKey string
 	var callLanguageSetting callLanguage
 	var incomingPCM chan []byte
 	var translated *frameSource
+	var peerVideo *pickupVideo
 	callEvents := make(chan event, 8)
 	transportFailures, stopTransport := h.transport.listen()
 	defer stopTransport()
@@ -355,6 +357,17 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 		var msg message
 		select {
 		case msg = <-incoming:
+		case <-mediaUpdate:
+			mediaUpdate = nil
+			if call != nil && progress.canSend() && !progress.live {
+				evidence := h.transport.waitingEvidence(call.ID(), progress.videoCall)
+				if reconnectDeadline == nil && evidence != "" && evidence != lastMediaEvidence {
+					notify("status", "对方已接听，双向翻译已就绪。"+evidence)
+					lastMediaEvidence = evidence
+				}
+				mediaUpdate = time.After(4 * time.Second)
+			}
+			continue
 		case failure := <-transportFailures:
 			if call != nil && failure.callID == call.ID() && call.State() != mc.CallPhaseEnded {
 				notify("ended", failure.reason)
@@ -369,7 +382,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 			}
 			continue
 		case <-deadline:
-			notify("ended", progress.timeoutText())
+			notify("ended", h.transport.endText(call.ID(), progress, "timeout"))
 			return
 		case result := <-pendingTranslation:
 			label := callLanguageSetting.Name + " → 普通话"
@@ -394,8 +407,13 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 			}
 			pendingTranslation = nil
 			progress.translationReady = true
+			if !progress.audioReceived && !progress.videoReceived {
+				mediaUpdate = time.After(4 * time.Second)
+			}
 			if progress.markLive(notify) {
 				deadline = nil
+			} else if progress.videoCall {
+				notify("sendReady", "对方已接听，翻译已就绪，正在等待对方的语音或视频。")
 			} else {
 				notify("sendReady", "对方已接听，翻译已就绪。你可以先说话，正在等待对方语音。")
 			}
@@ -403,16 +421,26 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 		case ev := <-callEvents:
 			switch ev.Kind {
 			case "ended":
-				notify("ended", progress.endText(ev.Text))
+				notify("ended", h.transport.endText(call.ID(), progress, ev.Text))
 				return
 			case "translationFailed":
 				notify("error", ev.Text+"，本次通话已结束。")
 				return
+			case "peerVideo":
+				// Authenticated, reassembled remote video is an inbound media
+				// signal even if the other phone keeps its microphone muted.
+				progress.videoReceived = true
+				if progress.markLive(notify) {
+					deadline = nil
+				}
 			case "accepted", "media":
 				if progress.accept(ev.Kind == "media", notify) {
 					deadline = time.After(mediaWait)
 					pendingTranslation = connectCallSpeech(ctx, astEndpoint, speechKey, callLanguageSetting)
 					speechKey = ""
+					if peerVideo != nil {
+						peerVideo.release()
+					}
 				}
 				if progress.markLive(notify) {
 					deadline = nil
@@ -465,11 +493,14 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 		typ, b := msg.typ, msg.body
 		var e error
 		if typ == websocket.MessageBinary {
-			if len(b) < 2 || call == nil || !progress.canSend() {
+			if len(b) < 2 || call == nil {
 				continue
 			}
 			switch b[0] {
 			case 1:
+				if !progress.canSend() {
+					continue
+				}
 				select {
 				case out.input <- b[1:]:
 				default:
@@ -477,9 +508,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 					return
 				}
 			case 2:
-				if video && call.SendVideoWithDuration(b[1:], time.Second/15) != nil && ctx.Err() != nil {
-					return
-				}
+				progress.sendVideo(b[1:], call.SendVideoWithDuration, notify)
 			}
 			continue
 		}
@@ -530,7 +559,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 				notify("error", "请选择语音或视频通话")
 				continue
 			}
-			video = q.Mode != "audio"
+			video := q.Mode != "audio"
 			language, ok := customerLanguage(q.Language)
 			if !ok {
 				notify("error", "请选择列表中的客户语言后重拨")
@@ -543,6 +572,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 			}
 			notify("status", "正在向 WhatsApp 申请呼叫并发送邀请")
 			dialCtx, end := context.WithTimeout(ctx, 25*time.Second)
+			h.transport.beginDial()
 			call, e = h.phone.CallWithOptions(dialCtx, target.String(), mc.CallOptions{Video: video})
 			end()
 			if e != nil {
@@ -550,6 +580,8 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 				continue
 			}
 			c := call
+			h.transport.bindCall(c.ID())
+			progress.videoCall = video
 			deadline = time.After(inviteWait)
 			speechKey, callLanguageSetting = q.Key, language
 			c.OnEnd(func(reason string) { signal("ended", reason) })
@@ -566,7 +598,18 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 				signal("media", "")
 			}
 			incomingPCM = make(chan []byte, int(mediaWait/time.Millisecond)*mc.SampleRate/(1000*mc.FrameSamples))
-			translated = attachCallMedia(c, video, incomingPCM, func() { failTranslation("接收对方语音的缓冲区已满") }, notify, send)
+			translated = attachCallAudio(c, incomingPCM, func() { failTranslation("接收对方语音的缓冲区已满") })
+			if video {
+				peerVideo = &pickupVideo{forward: func(b []byte) { send(websocket.MessageBinary, append([]byte{2}, b...)) }}
+				var first sync.Once
+				c.ReceiveVideo(mc.VideoSinkFunc(func(b []byte) {
+					if len(b) > 0 {
+						first.Do(func() { signal("peerVideo", "") })
+						peerVideo.receive(b)
+					}
+				}))
+				c.OnVideoKeyframeRequest(func() { notify("keyframe", "") })
+			}
 			notify("dialing", "呼叫邀请已发出，等待对方设备回执")
 			go h.directory.remember(owner, []chatRow{{jid: target, last: time.Now().Unix()}})
 		default:

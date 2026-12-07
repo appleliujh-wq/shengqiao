@@ -38,3 +38,107 @@ func TestMediaWorkerFailureIsScopedAndRedacted(t *testing.T) {
 	default:
 	}
 }
+
+func TestRelayProgressWaitsForPlaybackAndIsScopedToDial(t *testing.T) {
+	var m transportMonitor
+	failures, stop := m.listen()
+	defer stop()
+	m.beginDial()
+	log := zerolog.New(&m)
+	note := func(id, msg string) {
+		log.Info().Str("call_id", id).Str("irrelevant", "sensitive-private-fixture").Msg(msg)
+	}
+	p := outboundProgress{accepted: true, translationReady: true, videoCall: true}
+	note("target", firstAudioWrite) // Can precede the return from CallWithOptions.
+	note("other", firstRelayMedia)
+	if m.waitingEvidence("target", true) != "" {
+		t.Fatal("provisional dial evidence became visible before binding")
+	}
+	m.bindCall("target")
+	note("other", firstVideoWrite)
+	note("target", "first authenticated peer SRTCP received")
+	text := m.endText("target", p, "timeout")
+	if live := m.waitingEvidence("target", true); live == "" || !strings.HasSuffix(text, live) ||
+		m.waitingEvidence("other", true) != "" {
+		t.Fatal("live evidence mismatched the bound call or differed from timeout evidence")
+	}
+	if !strings.Contains(text, "已向 WhatsApp 中继写入语音包") || !strings.Contains(text, "尚未观察到") ||
+		strings.Contains(text, "sensitive") || strings.Contains(text, "target") {
+		t.Fatalf("early/wrong-call evidence or identifier leak: %q", text)
+	}
+	note("target", firstVideoWrite)
+	note("target", firstRelayMedia)
+	text = m.endText("target", p, "")
+	if !strings.Contains(text, "语音和视频包") || !strings.Contains(text, "已返回 RTP") ||
+		!strings.Contains(text, "尚未得到可播放") {
+		t.Fatalf("misreported wire and playback progress: %q", text)
+	}
+	select {
+	case <-failures:
+		t.Fatal("intermediate packet evidence ended the call")
+	default:
+	}
+	for _, end := range []string{"busy", "reject", "server:403", "hangup"} {
+		if got := m.endText("target", p, end); got != p.endText(end) {
+			t.Fatalf("overrode a specific end reason: %q", got)
+		}
+	}
+	p.videoReceived = true
+	if got := m.endText("target", p, ""); got != p.endText("") {
+		t.Fatalf("already-received media was treated as still connecting: %q", got)
+	}
+	p.videoReceived = false
+	log.Warn().Str("call_id", "target").Err(errors.New("relay recv: sensitive")).Msg("media ended")
+	if m.waitingEvidence("target", true) != "" {
+		t.Fatal("live progress text could replace a pending terminal failure")
+	}
+	if got := m.endText("target", p, "timeout"); got != transportFailureText("relay recv: sensitive") {
+		t.Fatal("terminal worker failure lost to a simultaneous deadline")
+	}
+	m.beginDial()
+	m.bindCall("fresh")
+	if strings.Contains(m.endText("fresh", p, "timeout"), "已返回 RTP") {
+		t.Fatal("previous call leaked into next call")
+	}
+	p.videoCall = false
+	note("fresh", firstAudioWrite)
+	note("fresh", firstRelayMedia)
+	if got := m.endText("fresh", p, "timeout"); !strings.Contains(got, "等待对方语音超时") ||
+		!strings.Contains(got, "已返回 RTP") || strings.Contains(got, "视频") {
+		t.Fatalf("voice-only call diagnostics: %q", got)
+	}
+}
+
+func TestOpusHintOnlyForExplicitCurrentCallSelectionWithoutPlayableMedia(t *testing.T) {
+	var m transportMonitor
+	_, stop := m.listen()
+	defer stop()
+	m.beginDial()
+	log := zerolog.New(&m)
+	report := func(id, name string) {
+		log.Info().Str("call_id", id).Str("codec", name).Msg(selectedCodec)
+	}
+	call := outboundProgress{accepted: true, translationReady: true}
+	check := func(p outboundProgress, reason string, wantOpus bool) {
+		t.Helper()
+		got := m.endText("test", p, reason)
+		if strings.Contains(got, "Opus") != wantOpus || strings.Contains(got, "private-fixture") {
+			t.Fatalf("wrong codec hint or unfiltered provider data: %q", got)
+		}
+	}
+	report("other", "opus")
+	m.bindCall("test")
+	check(call, "timeout", false)
+	report("test", "opus")
+	check(call, "", true)
+	check(call, "timeout", true)
+	check(call, "busy", false)
+	check(outboundProgress{accepted: true}, "timeout", false)
+	check(outboundProgress{translationReady: true}, "timeout", false)
+	check(outboundProgress{accepted: true, translationReady: true, audioReceived: true}, "timeout", false)
+	report("test", "mlow")
+	check(call, "timeout", false)
+	report("test", "opus")
+	report("test", "unknown-private-fixture")
+	check(call, "timeout", false)
+}

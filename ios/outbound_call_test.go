@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -47,6 +48,86 @@ func TestDirectCallAdvancesOnlyOnPeerEvidence(t *testing.T) {
 		if !slices.Equal(phases, []string{"ringing", "accepted", "live"}) {
 			t.Fatalf("unexpected phases %v", phases)
 		}
+	}
+}
+
+func TestVideoStartsAfterPickupIndependentlyOfTranslation(t *testing.T) {
+	var p outboundProgress
+	var phases []string
+	notify := func(kind, _ string) { phases = append(phases, kind) }
+	start := []byte{0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3}
+	delta := []byte{0, 0, 1, 0x41, 3}
+	packets := 0
+	ready := false
+	submit := func(_ []byte, duration time.Duration) error {
+		if duration != time.Second/15 {
+			t.Fatal("incorrect video clock")
+		}
+		packets++
+		if !ready {
+			return errors.New("sender not ready")
+		}
+		return nil
+	}
+	p.accepted = true
+	p.sendVideo(start, submit, notify) // audio-only calls never send camera data
+	p.accepted, p.videoCall = false, true
+	p.deviceReceipt(notify)
+	p.sendVideo(start, submit, notify)
+	if packets != 0 {
+		t.Fatal("camera frame leaked before pickup or during audio-only call")
+	}
+	p.accept(false, notify)
+	p.sendVideo(start, submit, notify) // first keyframe lost during relay startup
+	if p.canSend() || p.videoSubmitted || !p.videoWaiting {
+		t.Fatal("camera readiness conflated with translator or actual reception")
+	}
+	ready = true
+	p.sendVideo(delta, submit, notify)
+	p.sendVideo(delta, submit, notify)
+	p.sendVideo(start, submit, notify)
+	p.sendVideo(start, submit, notify)
+	if packets != 5 || p.videoReceived || !slices.Equal(phases, []string{"ringing", "accepted", "keyframe", "videoSent"}) {
+		t.Fatalf("unexpected video sequence %v / %d", phases, packets)
+	}
+	p.translationReady = true
+	if p.markLive(notify) || !strings.Contains(p.timeoutText(), "未收到对方") {
+		t.Fatal("local video submission falsely confirmed the peer's media")
+	}
+	p.videoReceived = true
+	if !p.markLive(notify) || p.audioReceived || p.markLive(notify) {
+		t.Fatal("remote video alone is sufficient to confirm reception once translation is ready")
+	}
+}
+
+func TestReceivedVideoWaitsForPickupAndKeepsLatestDecodableSequence(t *testing.T) {
+	key := []byte{0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 4}
+	delta := []byte{0, 0, 1, 0x41, 2}
+	var lastBytes []byte
+	sink := &pickupVideo{forward: func(f []byte) { lastBytes = append(lastBytes, f[len(f)-1]) }}
+	sink.receive(delta)
+	sink.receive(key)
+	sink.receive(delta)
+	key[len(key)-1]++
+	sink.receive(key) // new GOP supersedes the stale keyframe
+	sink.receive(delta)
+	key[len(key)-1]++ // SDK may reuse its frame after returning
+	if len(lastBytes) != 0 {
+		t.Fatal("received frame was displayed before pickup")
+	}
+	sink.release()
+	sink.release()
+	sink.receive(key)
+	if !bytes.Equal(lastBytes, []byte{5, 2, 6}) || len(sink.pending) != 0 {
+		t.Fatal("first displayable frame was lost, mutated, reordered, or replayed")
+	}
+	deferSink := &pickupVideo{forward: sink.forward}
+	deferSink.receive(key)
+	for range 40 {
+		deferSink.receive(delta)
+	}
+	if len(deferSink.pending) != 0 || deferSink.size != 0 {
+		t.Fatal("unanswered calls retained excessive video")
 	}
 }
 

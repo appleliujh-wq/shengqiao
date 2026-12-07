@@ -106,6 +106,7 @@ details summary { color:var(--teal); font-weight:600; cursor:pointer; min-height
     <p class="small">请戴耳机并保持声桥在前台。双方语音会发送给火山引擎翻译。</p>
     <div class="actions" id="dialActions"><button id="audio" class="primary">语音通话</button><button id="video" class="secondary">视频通话</button></div>
     <p id="status" class="notice" role="status" aria-atomic="true"></p>
+    <p id="videoStatus" class="small" role="status" aria-atomic="true" hidden></p>
     <div id="stage" hidden><canvas id="remote" aria-label="对方画面"></canvas><video id="local" autoplay muted playsinline aria-label="本机画面"></video></div>
     <div class="actions" id="hangup" hidden><button id="end" class="danger">挂断</button></div>
   </div>

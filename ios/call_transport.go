@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"sync"
@@ -10,7 +11,7 @@ import (
 )
 
 // In the pinned SDK a failed media worker emits a warning without ending the
-// signaling call. Keep only its call ID and a fixed, user-facing reason in memory.
+// signaling call. Intermediate packet observations must never terminate it.
 type transportFailure struct {
 	callID string
 	reason string
@@ -19,10 +20,27 @@ type transportFailure struct {
 type transportMonitor struct {
 	mu       sync.Mutex
 	listener chan transportFailure
+	callID   string
+	calls    map[string]relayObservation
+}
+
+const (
+	firstAudioWrite = "first RTP sent to relay, outbound media flowing"
+	firstVideoWrite = "first video RTP sent to relay, outbound video flowing"
+	firstRelayMedia = "first RTP-classified packet from relay, relay is bridging the peer's media"
+	selectedCodec   = "selected audio codec from voip_settings"
+)
+
+type relayObservation struct {
+	audioWritten bool
+	videoWritten bool
+	rtpReceived  bool
+	opusSelected bool
+	failure      string
 }
 
 func (m *transportMonitor) option() mc.Option {
-	return mc.WithLogger(zerolog.New(m).Level(zerolog.WarnLevel))
+	return mc.WithLogger(zerolog.New(m).Level(zerolog.InfoLevel))
 }
 
 func (m *transportMonitor) listen() (<-chan transportFailure, func()) {
@@ -35,29 +53,142 @@ func (m *transportMonitor) listen() (<-chan transportFailure, func()) {
 		defer m.mu.Unlock()
 		if m.listener == ch {
 			m.listener = nil
+			m.calls = nil
+			m.callID = ""
 		}
 	}
 }
 
+// The SDK can emit media events before returning the outgoing call ID.
+// Keep a small provisional set during dial, then retain only the matching call.
+func (m *transportMonitor) beginDial() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.callID = ""
+	m.calls = make(map[string]relayObservation)
+}
+
+func (m *transportMonitor) bindCall(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.callID = id
+	m.calls = map[string]relayObservation{id: m.calls[id]}
+}
+
 func (m *transportMonitor) Write(p []byte) (int, error) {
+	// Ignore other informational logging without parsing identifiers, addresses
+	// or payload fields. This sink never forwards or persists the input.
+	if !bytes.Contains(p, []byte(`"call_id"`)) {
+		return len(p), nil
+	}
 	var entry struct {
 		CallID  string `json:"call_id"`
 		Message string `json:"message"`
 		Error   string `json:"error"`
+		Codec   string `json:"codec"`
 	}
-	if json.Unmarshal(p, &entry) != nil || entry.Message != "media ended" || entry.CallID == "" {
+	if json.Unmarshal(p, &entry) != nil || entry.CallID == "" {
 		return len(p), nil
 	}
-	reason := transportFailureText(entry.Error)
-	if reason != "" {
-		m.mu.Lock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stats, known := m.calls[entry.CallID]
+	switch entry.Message {
+	case firstAudioWrite:
+		stats.audioWritten = true
+	case firstVideoWrite:
+		stats.videoWritten = true
+	case firstRelayMedia:
+		stats.rtpReceived = true
+	case selectedCodec:
+		// The pinned SDK returns "opus" or "mlow". Unknown or absent values
+		// clear any earlier observation; no arbitrary codec text is retained.
+		stats.opusSelected = entry.Codec == "opus"
+	case "media ended":
+		reason := transportFailureText(entry.Error)
+		if reason == "" {
+			return len(p), nil
+		}
+		stats.failure = reason
 		select {
 		case m.listener <- transportFailure{entry.CallID, reason}:
 		default:
 		}
-		m.mu.Unlock()
+	default:
+		return len(p), nil
+	}
+	if m.calls != nil && (known || (m.callID == "" && len(m.calls) < 8)) {
+		m.calls[entry.CallID] = stats
 	}
 	return len(p), nil
+}
+
+// Add packet evidence only when the peer accepted but no playable media
+// arrived. Specific peer/server end reasons keep their own wording.
+func (m *transportMonitor) endText(id string, p outboundProgress, reason string) string {
+	base := p.endText(reason)
+	if !p.accepted || !p.translationReady || p.audioReceived || p.videoReceived {
+		return base
+	}
+	switch strings.ToLower(reason) {
+	case "", "timeout", "timed_out":
+	default:
+		return base
+	}
+	stats, ok := m.snapshot(id)
+	if !ok {
+		return base
+	}
+	if stats.failure != "" {
+		return stats.failure
+	}
+	prefix := "对方已接听，通话结束。"
+	if reason != "" {
+		prefix = "对方已接听，等待对方语音超时。"
+		if p.videoCall {
+			prefix = "对方已接听，等待对方音视频超时。"
+		}
+	}
+	return prefix + stats.describe(p.videoCall)
+}
+
+func (m *transportMonitor) snapshot(id string) (relayObservation, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stats, ok := m.calls[id]
+	return stats, ok && id != "" && m.callID == id
+}
+
+func (m *transportMonitor) waitingEvidence(id string, video bool) string {
+	stats, ok := m.snapshot(id)
+	if !ok || stats.failure != "" {
+		return ""
+	}
+	return stats.describe(video)
+}
+
+func (stats relayObservation) describe(video bool) string {
+	out := "尚未确认本机已向 WhatsApp 中继写入媒体包。"
+	switch {
+	case stats.audioWritten && stats.videoWritten:
+		out = "本机已向 WhatsApp 中继写入语音和视频包。"
+	case stats.audioWritten:
+		out = "本机已向 WhatsApp 中继写入语音包。"
+	case stats.videoWritten:
+		out = "本机已向 WhatsApp 中继写入视频包。"
+	}
+	media := "语音"
+	if video {
+		media = "音视频"
+	}
+	in := "尚未观察到中继返回的 RTP 媒体包。"
+	if stats.rtpReceived {
+		in = "中继已返回 RTP 数据，声桥尚未得到可播放的对方" + media + "。"
+	}
+	if stats.opusSelected {
+		in += "本次选择了 Opus，当前通话库尚未完整支持该语音格式。"
+	}
+	return out + in
 }
 
 func transportFailureText(detail string) string {

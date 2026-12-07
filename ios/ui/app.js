@@ -16,6 +16,8 @@ let keyEdited = false, keyStored = false, vaultBusy = false;
 const languageSelectors = [$('homeLanguage'), $('callLanguage'), $('settingsLanguage')];
 const callPhases = ['dialing','ringing','accepted','sendReady','live'];
 const canSendMedia = current => current.phase === 'sendReady' || current.phase === 'live';
+const peerAccepted = current => current.phase === 'accepted' || canSendMedia(current);
+const canSendVideo = current => current.mode === 'video' && peerAccepted(current);
 const digits = text => text.trim().replace(/^\+/, '').replace(/[\s()-]/g, '');
 const validPhone = text => /^[1-9]\d{6,14}$/.test(text);
 const textAt = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
@@ -284,6 +286,7 @@ function choose(person) {
   textAt('callNumber',person.number && selected.name !== '+'+person.number ? '+'+person.number : '');
   textAt('callAvatar',initials(person));
   textAt('status','');
+  $('videoStatus').hidden = true;
   textAt('callTitle','选择通话方式');
   $('captions').hidden = true;
   showPage('call');
@@ -358,6 +361,12 @@ function receiveEvent(data) {
       break;
     case 'keyframe':
       if(call) call.keyframe=true; break;
+    case 'videoSent':
+      if (call && canSendVideo(call) && !call.videoSent) {
+        call.videoSent = true;
+        showVideoStatus(call);
+      }
+      break;
     case 'in': case 'out':
       if(call) textAt(kind,text); break;
     case 'ended':
@@ -419,7 +428,7 @@ function connect() {
       const lastStage = {
         accepted:'对方已接听，正在建立通话连接。',
         sendReady:'对方已接听，翻译已就绪，尚未收到对方语音。',
-        live:'已收到对方语音，双向翻译已就绪。'
+        live:'通话线路已连通，双向翻译已就绪。'
       }[call.phase];
       textAt('status',(lastStage || '') + '声桥本机连接中断，通话已结束。');
     }
@@ -443,7 +452,7 @@ function connect() {
       receiveEvent(data);
       return;
     }
-    if (!call) return;
+    if (!call || !peerAccepted(call)) return;
     const bytes = new Uint8Array(event.data);
     if (bytes[0]===1) play(call,bytes.slice(1));
     if (bytes[0]===2 && call.mode==='video') showFrame(call,bytes.subarray(1));
@@ -461,9 +470,11 @@ function checkConnection() {
   send({cmd:'ping'});
 }
 function packet(current,type,bytes) {
-  if(call!==current || !canSendMedia(current) || socket?.readyState!==1 || socket.bufferedAmount>500000) return;
+  const ready = type === 2 ? canSendVideo(current) : canSendMedia(current);
+  if(call!==current || !ready || socket?.readyState!==1 || socket.bufferedAmount>500000) return false;
   const buf = new Uint8Array(bytes.byteLength+1);
   buf[0]=type; buf.set(bytes,1); socket.send(buf);
+  return true;
 }
 function stopMedia() {
   const current=call;
@@ -497,7 +508,16 @@ function play(current,bytes) {
   current.nextPlay=Math.max(current.nextPlay,current.ctx.currentTime+.015);
   node.start(current.nextPlay); current.nextPlay+=buffer.duration;
 }
+function showVideoStatus(current) {
+  const outgoing = current.videoSent ? '本机画面已提交通话模块' : '本机画面尚未提交';
+  const incoming = current.videoDrawn ? '已显示对方画面' : current.videoReceived ? '已收到对方视频，尚未显示' : '尚未收到对方画面';
+  textAt('videoStatus',outgoing + ' · ' + incoming);
+}
 function showFrame(current,data) {
+  if (!current.videoReceived && data.length) {
+    current.videoReceived = true;
+    showVideoStatus(current);
+  }
   let key=false;
   for(let i=2;i<data.length-1;i++){
     if(data[i]===1 && data[i-1]===0 && data[i-2]===0 && (data[i+1]&31)===5){key=true;break;}
@@ -511,11 +531,15 @@ function showFrame(current,data) {
           const canvas=$('remote');
           canvas.width=frame.displayWidth; canvas.height=frame.displayHeight;
           canvas.getContext('2d').drawImage(frame,0,0);
+          if (!current.videoDrawn) {
+            current.videoDrawn = true;
+            showVideoStatus(current);
+          }
         } finally {frame.close();}
       },
       error:()=>{current.decoder=null;}
     });
-    current.decoder.configure({codec:'avc1.42E01F'});
+    current.decoder.configure({codec:'avc1.42E01F',optimizeForLatency:true});
   }
   try { current.decoder.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:Math.round(performance.now()*1000),data})); }
   catch { if(current.decoder && current.decoder.state!=='closed') current.decoder.close(); current.decoder=null; }
@@ -529,9 +553,20 @@ async function startVideo(current) {
   const config={codec:'avc1.42E01F',width:canvas.width,height:canvas.height,framerate:15,bitrate:600000,avc:{format:'annexb'},latencyMode:'realtime'};
   if(!(await VideoEncoder.isConfigSupported(config)).supported) throw Error('此设备不支持所需的 H.264 编码');
   if(call!==current) return;
+  // If the local socket drops an access unit, resume at a fresh keyframe
+  // rather than feeding dependent pictures to a decoder missing their reference.
+  let needsKeyChunk = true;
   current.encoder=new VideoEncoder({
     output:chunk=>{
-      const bytes=new Uint8Array(chunk.byteLength); chunk.copyTo(bytes); packet(current,2,bytes);
+      if (call !== current) return;
+      if (needsKeyChunk && chunk.type !== 'key') {
+        current.keyframe = true;
+        return;
+      }
+      const bytes=new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      needsKeyChunk = !packet(current,2,bytes);
+      if (needsKeyChunk) current.keyframe = true;
     },
     error:()=>{if(call===current) hangup('视频编码中断，请重新拨打。');}
   });
@@ -539,7 +574,7 @@ async function startVideo(current) {
   const graphics=canvas.getContext('2d');
   let frames=0;
   current.timer=setInterval(()=>{
-    if(!canSendMedia(current) || current.encoder.encodeQueueSize>1) return;
+    if(!canSendVideo(current) || current.encoder.encodeQueueSize>1) return;
     graphics.drawImage(local,0,0,canvas.width,canvas.height);
     const frame=new VideoFrame(canvas,{timestamp:Math.round(performance.now()*1000)});
     try {
@@ -592,6 +627,8 @@ async function dial(mode) {
   }
   const current={mode,language:language.value,keyframe:true,nextPlay:0,dialSent:false,phase:'preparing'};
   call=current;
+  $('videoStatus').hidden = mode !== 'video';
+  if (mode === 'video') showVideoStatus(current);
   textAt('callTitle',mode==='audio'?'语音通话':'视频通话');
   textAt('status',mode==='audio'?'正在开启麦克风…':'正在开启麦克风和摄像头…');
   textAt('out','等待发言'); textAt('in','等待对方发言');

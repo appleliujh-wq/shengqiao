@@ -72,3 +72,14 @@
 +		t.Fatal("group relay handling changed")
 +	}
 +}
+--- a/engine_media.go
++++ b/engine_media.go
+@@ -596 +596 @@
+-				log.Info().Int("bytes", len(packet)).Msg("first RTP sent to relay, outbound media flowing")
++				log.Info().Str("call_id", callID).Int("bytes", len(packet)).Msg("first RTP sent to relay, outbound media flowing")
+@@ -907 +907 @@
+-			log.Info().Int("bytes", n).Msg("first RTP-classified packet from relay, relay is bridging the peer's media")
++			log.Info().Str("call_id", callID).Int("bytes", n).Msg("first RTP-classified packet from relay, relay is bridging the peer's media")
+@@ -1539 +1539 @@
+-			Int("packets", sent).
++			Str("call_id", vs.callID).Int("packets", sent).

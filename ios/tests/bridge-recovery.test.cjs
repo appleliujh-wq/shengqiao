@@ -27,6 +27,7 @@ class Element {
   get options() { return this.children; }
   get selectedOptions() { return this.children.filter(option => option.value === this.value); }
   setAttribute() {}
+  getContext() { return {drawImage() {}, clearRect() {}}; }
 }
 
 function openPage(hash, previousState = null, runtime = {}) {
@@ -61,11 +62,11 @@ function openPage(hash, previousState = null, runtime = {}) {
     send(value) { commands.push(typeof value === 'string' ? JSON.parse(value) : value); }
     close() { this.readyState = 3; this.onclose?.({}); }
   }
-  const window = { scrollTo() {}, addEventListener() {} };
+  const window = { scrollTo() {}, addEventListener() {}, ...runtime.window };
   const document = { getElementById: get, createElement: () => new Element(), addEventListener() {}, visibilityState: 'visible' };
   vm.runInNewContext(script, {
     window, document, location, history, Option, WebSocket, URL,
-    clearTimeout() {}, setTimeout() { return 1; }, clearInterval() {}, ...runtime
+    clearTimeout() {}, setTimeout() { return 1; }, clearInterval() {}, ...runtime, window
   });
   socket?.onopen?.({});
   const emit = (kind, fields = {}) => socket.onmessage({ data: JSON.stringify({ kind, ...fields }) });
@@ -96,6 +97,80 @@ test('returning to contacts after a bridge interruption keeps the directory and 
   assert.equal(page.get('home').hidden, false);
   assert.equal(page.get('homeLanguage').value, 'ar');
   assert.equal(page.get('list').children.length, 1);
+});
+
+test('video sends a keyframe on pickup while translation connects and reports actual send and render separately', async () => {
+  let tick, output, decode, render, capture;
+  const encodes = [];
+  class VideoEncoder {
+    static async isConfigSupported() { return {supported:true}; }
+    constructor(options) { output=options.output; }
+    encodeQueueSize = 0;
+    configure() {}
+    encode(frame, options) { encodes.push(options.keyFrame); }
+    close() {}
+  }
+  class VideoDecoder {
+    constructor(options) { render=options.output; }
+    configure() {}
+    decode(chunk) { decode=chunk; }
+    close() {}
+  }
+  class VideoFrame { close() {} }
+  class EncodedVideoChunk { constructor(init) { Object.assign(this,init); } }
+  const node = () => ({connect() {},disconnect() {}});
+  class AudioContext {
+    sampleRate = 48000;
+    async resume() {}
+    async close() {}
+    createMediaStreamSource() { return node(); }
+    createScriptProcessor() { return capture=node(); }
+    createGain() { return {...node(),gain:{}}; }
+  }
+  const codecs = {VideoEncoder,VideoDecoder,VideoFrame,EncodedVideoChunk};
+  const navigator = {mediaDevices:{getUserMedia:async () => ({getTracks:()=>[]})}};
+  const page = openPage('#'+ticket,null,{
+    ...codecs,window:codecs,AudioContext,navigator,performance,
+    setInterval(fn) { tick=fn; return 1; }
+  });
+  page.get('local').play = async () => {};
+  openCustomer(page);
+  await page.get('video').onclick();
+  assert.equal(page.commands.at(-1).cmd,'dial');
+  for (const phase of ['dialing','ringing']) { page.emit(phase); tick(); }
+  assert.deepEqual(encodes,[]);
+  page.socket.onmessage({data:Uint8Array.of(2,0,0,0,1,0x65).buffer});
+  page.socket.onmessage({data:Uint8Array.of(1,0,0).buffer});
+  assert.equal(decode,undefined);
+  assert.match(page.get('videoStatus').textContent,/尚未收到/);
+  page.emit('accepted'); tick();
+  assert.deepEqual(encodes,[true]);
+  const chunk = type => ({type,byteLength:5,copyTo(bytes) { bytes.set([0,0,0,1,type==='key'?0x65:0x41]); }});
+  const videos = () => page.commands.filter(value => value[0] === 2);
+  output(chunk('key'));
+  assert.equal(videos().length,1);
+  assert.match(page.get('videoStatus').textContent,/尚未提交.*尚未收到/);
+  capture.onaudioprocess({inputBuffer:{getChannelData:()=>Float32Array.of(0,0,0)}});
+  assert.ok(!page.commands.some(value => value[0] === 1));
+  page.emit('videoSent');
+  assert.match(page.get('videoStatus').textContent,/已提交.*尚未收到/);
+  page.socket.bufferedAmount=600000;
+  output(chunk('delta'));
+  page.socket.bufferedAmount=0;
+  output(chunk('delta'));
+  assert.equal(videos().length,1);
+  tick(); assert.equal(encodes.at(-1),true);
+  output(chunk('key')); assert.equal(videos().length,2);
+  page.socket.onmessage({data:Uint8Array.of(2,0,0,0,1,0x65).buffer});
+  assert.equal(decode.type,'key');
+  assert.match(page.get('videoStatus').textContent,/已收到对方视频，尚未显示/);
+  render({displayWidth:640,displayHeight:480,close() {}});
+  assert.match(page.get('videoStatus').textContent,/已提交.*已显示对方画面/);
+  page.emit('ended',{text:'通话已结束'});
+  assert.equal(page.get('videoStatus').hidden,false);
+  assert.match(page.get('videoStatus').textContent,/已显示对方画面/);
+  await page.get('audio').onclick();
+  assert.equal(page.get('videoStatus').hidden,true);
 });
 
 test('reloading the same history entry restores the bridge credential after its launch fragment is removed', () => {
