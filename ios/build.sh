@@ -7,7 +7,7 @@ app="$build/Payload/Shengqiao.app"
 mkdir -p "$app"
 python3 prepare_relay.py "$build"
 modfile="$build/iphone.mod"
-go test -mod=readonly -modfile="$modfile" -run '^TestShengqiaoOutgoingRelayUpdate$' github.com/purpshell/meowcaller
+go test -mod=readonly -modfile="$modfile" -run '^TestShengqiao' github.com/purpshell/meowcaller github.com/purpshell/meowcaller/relay
 go test -mod=readonly -modfile="$modfile" ./...
 sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 cat > "$build/clang-ios" <<'SH'

@@ -25,9 +25,10 @@ def prepare(build: Path) -> None:
     with zipfile.ZipFile(info["Zip"]) as archive:
         archive.extractall(build)
     (build / f"{module}@{version}").rename(target)
-    patch = ios / "patches" / "outbound-relay.patch"
-    subprocess.run(["git", "apply", "--no-index", "--unidiff-zero", "-p1", str(patch)],
-                   cwd=target, check=True)
+    for name in ("outbound-relay.patch", "relay-context.patch", "relay-apple-address.patch", "relay-retry.patch"):
+        patch = ios / "patches" / name
+        subprocess.run(["git", "apply", "--no-index", "--unidiff-zero", "-p1", str(patch)],
+                       cwd=target, check=True)
 
     go_mod = build / "iphone.mod"
     shutil.copyfile(ios / "go.mod", go_mod)

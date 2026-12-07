@@ -1,0 +1,230 @@
+--- a/engine_media.go
++++ b/engine_media.go
+@@ -7,0 +8 @@
++	"errors"
+@@ -95,0 +97 @@
++	retryRelay := !m.group && m.direction == CallDirectionOutgoing
+@@ -104 +106 @@
+-		if err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound); err != nil {
++		if err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound, retryRelay); err != nil {
+@@ -107,0 +110,60 @@
++}
++
++// An allocation may advertise several addresses for its elected relay. Preserve
++// the elected relay's identity and credentials when choosing a second address.
++func alternateRelayAddress(rd *relayData, elected *relayEndpoint) relayAddress {
++	first := elected.addresses[0]
++	for i := range rd.endpoints {
++		ep := &rd.endpoints[i]
++		if ep != elected && ((elected.relayName == "" && elected.relayID == 0) ||
++			ep.relayName != elected.relayName || ep.relayID != elected.relayID ||
++			ep.tokenID != elected.tokenID || ep.authTokenID != elected.authTokenID || ep.isFNA != elected.isFNA) {
++			continue
++		}
++		for _, addr := range ep.addresses {
++			if addr != first && addr.port != 0 && net.ParseIP(addr.ipv4).To4() != nil {
++				return addr
++			}
++		}
++	}
++	return first
++}
++
++// Try at most twice. Repeating the same address is useful only for a transient
++// transport failure. A different advertised address may recover a route error.
++func connectElectedRelay(ctx context.Context, rd *relayData, ep *relayEndpoint, retry bool,
++	dial func(context.Context, relayAddress) (*relay.RelayMediaChannel, error),
++) (*relay.RelayMediaChannel, relayAddress, error) {
++	addr := ep.addresses[0]
++	for attempt := 1; ; attempt++ {
++		if err := ctx.Err(); err != nil {
++			return nil, relayAddress{}, err
++		}
++		attemptCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
++		ch, err := dial(attemptCtx, addr)
++		timedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
++		cancel()
++		if err == nil {
++			if canceled := ctx.Err(); canceled != nil {
++				ch.Close()
++				return nil, relayAddress{}, canceled
++			}
++			return ch, addr, nil
++		}
++		if ctx.Err() != nil {
++			return nil, relayAddress{}, ctx.Err()
++		}
++		if attempt == 2 {
++			return nil, relayAddress{}, fmt.Errorf("relay connect: after 2 attempts: %w", err)
++		}
++		if !retry || errors.Is(err, context.Canceled) {
++			return nil, relayAddress{}, fmt.Errorf("relay connect: %w", err)
++		}
++		next := alternateRelayAddress(rd, ep)
++		var networkError net.Error
++		if next == addr && !timedOut && !errors.Is(err, context.DeadlineExceeded) &&
++			!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.As(err, &networkError) {
++			return nil, relayAddress{}, fmt.Errorf("relay connect: %w", err)
++		}
++		addr = next
++	}
+@@ -114 +176 @@
+-func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, inbound bool) (*relay.RelayMediaChannel, []byte, error) {
++func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, inbound, retry bool) (*relay.RelayMediaChannel, []byte, error) {
+@@ -120,5 +182,8 @@
+-	addr := &net.UDPAddr{IP: net.ParseIP(ep.addresses[0].ipv4), Port: int(ep.addresses[0].port)}
+-	log.Info().Str("relay_name", ep.relayName).Str("addr", addr.String()).Msg("connecting media transport to relay")
+-	e.c.diag.Emit("relay", map[string]any{
+-		"event": "endpoint", "relay_name": ep.relayName,
+-		"ipv4": ep.addresses[0].ipv4, "port": ep.addresses[0].port, "token_id": ep.tokenID,
++	ch, selected, err := connectElectedRelay(ctx, rd, ep, retry, func(attemptCtx context.Context, candidate relayAddress) (*relay.RelayMediaChannel, error) {
++		addr := &net.UDPAddr{IP: net.ParseIP(candidate.ipv4), Port: int(candidate.port)}
++		log.Info().Str("relay_name", ep.relayName).Str("addr", addr.String()).Msg("connecting media transport to relay")
++		e.c.diag.Emit("relay", map[string]any{
++			"event": "endpoint", "relay_name": ep.relayName,
++			"ipv4": candidate.ipv4, "port": candidate.port, "token_id": ep.tokenID,
++		})
++		return relay.ConnectRelayMediaContext(attemptCtx, addr, relay.WithLogger(log))
+@@ -126,21 +191,2 @@
+-
+-	type result struct {
+-		ch  *relay.RelayMediaChannel
+-		err error
+-	}
+-	done := make(chan result, 1)
+-	go func() {
+-		ch, err := relay.ConnectRelayMedia(addr, relay.WithLogger(log))
+-		done <- result{ch, err}
+-	}()
+-	var ch *relay.RelayMediaChannel
+-	select {
+-	case r := <-done:
+-		if r.err != nil {
+-			return nil, nil, fmt.Errorf("relay connect: %w", r.err)
+-		}
+-		ch = r.ch
+-	case <-time.After(12 * time.Second):
+-		return nil, nil, fmt.Errorf("relay connect timed out (DTLS didn't complete)")
+-	case <-ctx.Done():
+-		return nil, nil, ctx.Err()
++	if err != nil {
++		return nil, nil, err
+@@ -163 +209 @@
+-	endpointXor, ok := stun.EncodeXorRelayEndpoint(ep.addresses[0].ipv4, ep.addresses[0].port, log)
++	endpointXor, ok := stun.EncodeXorRelayEndpoint(selected.ipv4, selected.port, log)
+@@ -192 +238 @@
+-func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKey []byte, selfLID, peerLID string, rd *relayData, inbound bool) error {
++func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKey []byte, selfLID, peerLID string, rd *relayData, inbound, retry bool) error {
+@@ -223 +269 @@
+-	ch, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, inbound)
++	ch, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, inbound, retry)
+--- /dev/null
++++ b/shengqiao_relay_retry_test.go
+@@ -0,0 +1,107 @@
++package meowcaller
++
++import (
++	"context"
++	"errors"
++	"io"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/purpshell/meowcaller/relay"
++)
++
++func TestShengqiaoRelayRetry(t *testing.T) {
++	first := relayAddress{ipv4: "192.0.2.1", port: 32100}
++	second := relayAddress{ipv4: "192.0.2.2", port: 32101}
++	elected := relayEndpoint{relayID: 2, relayName: "fixture", tokenID: 3, authTokenID: 4, addresses: []relayAddress{first}}
++	alternate := elected
++	alternate.addresses = []relayAddress{first, second}
++	other := alternate
++	other.relayName = "unrelated"
++	other.addresses = []relayAddress{{ipv4: "192.0.2.3", port: 443}}
++
++	t.Run("recovers on provisioned address", func(t *testing.T) {
++		rd := &relayData{endpoints: []relayEndpoint{elected, other, alternate}}
++		var tried []relayAddress
++		success := new(relay.RelayMediaChannel)
++		channel, selected, err := connectElectedRelay(context.Background(), rd, &rd.endpoints[0], true,
++			func(ctx context.Context, addr relayAddress) (*relay.RelayMediaChannel, error) {
++				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 12*time.Second {
++					t.Fatal("missing attempt deadline")
++				}
++				tried = append(tried, addr)
++				if addr == second {
++					return success, nil
++				}
++				return nil, context.DeadlineExceeded
++			})
++		if err != nil || channel != success || selected != second || !slices.Equal(tried, []relayAddress{first, second}) {
++			t.Fatalf("wrong allocation choice: %v %v %v", tried, selected, err)
++		}
++	})
++
++	t.Run("enforces relay identity and credentials", func(t *testing.T) {
++		for _, change := range []func(*relayEndpoint){
++			func(e *relayEndpoint) { e.relayName = "other" },
++			func(e *relayEndpoint) { e.relayID++ },
++			func(e *relayEndpoint) { e.tokenID++ },
++			func(e *relayEndpoint) { e.authTokenID++ },
++			func(e *relayEndpoint) { e.isFNA = true },
++		} {
++			candidate := alternate
++			change(&candidate)
++			rd := &relayData{endpoints: []relayEndpoint{elected, candidate}}
++			if addr := alternateRelayAddress(rd, &rd.endpoints[0]); addr != first {
++				t.Fatal("accepted endpoint from a different relay or allocation")
++			}
++		}
++		anonymous := elected
++		anonymous.relayID, anonymous.relayName = 0, ""
++		spare := anonymous
++		spare.addresses = []relayAddress{second}
++		rd := &relayData{endpoints: []relayEndpoint{anonymous, spare}}
++		if alternateRelayAddress(rd, &rd.endpoints[0]) != first {
++			t.Fatal("assumed two anonymous relay endpoints were the same")
++		}
++	})
++
++	t.Run("bounds retries and skips permanent local failures", func(t *testing.T) {
++		permanent := errors.New("local configuration error")
++		for _, tc := range []struct {
++			retry    bool
++			err      error
++			attempts int
++		}{{false, io.ErrUnexpectedEOF, 1}, {true, permanent, 1}, {true, context.DeadlineExceeded, 2}} {
++			rd := &relayData{endpoints: []relayEndpoint{elected}}
++			calls := 0
++			_, _, err := connectElectedRelay(context.Background(), rd, &rd.endpoints[0], tc.retry, func(_ context.Context, addr relayAddress) (*relay.RelayMediaChannel, error) {
++				calls++
++				if addr != first {
++					t.Fatal("invented fallback address")
++				}
++				return nil, tc.err
++			})
++			if !errors.Is(err, tc.err) || calls != tc.attempts || strings.Contains(err.Error(), "after 2 attempts:") != (calls == 2) {
++				t.Fatalf("attempts=%d err=%v", calls, err)
++			}
++		}
++	})
++
++	t.Run("hangup cancels pending setup without retry", func(t *testing.T) {
++		ctx, stop := context.WithCancel(context.Background())
++		defer stop()
++		rd := &relayData{endpoints: []relayEndpoint{elected, alternate}}
++		calls := 0
++		_, _, err := connectElectedRelay(ctx, rd, &rd.endpoints[0], true, func(attempt context.Context, _ relayAddress) (*relay.RelayMediaChannel, error) {
++			calls++
++			stop()
++			<-attempt.Done()
++			return nil, io.EOF
++		})
++		if err != context.Canceled || calls != 1 {
++			t.Fatalf("attempts=%d err=%v", calls, err)
++		}
++	})
++}

@@ -196,7 +196,21 @@ func transportFailureText(detail string) string {
 	case detail == "", strings.Contains(detail, "context canceled"), strings.Contains(detail, "call ended during media startup"):
 		return ""
 	case strings.HasPrefix(detail, "relay connect timed out"), strings.HasPrefix(detail, "relay connect:"):
-		return "连接 WhatsApp 语音中继失败。可以把声桥这台手机从 Wi-Fi 切到蜂窝网络，或从蜂窝网络切到 Wi-Fi，再试一次。"
+		message := "连接 WhatsApp 媒体中继失败。"
+		switch {
+		case strings.Contains(detail, "bind udp:"):
+			message += "本机未能打开用于通话的网络端口。"
+		case strings.Contains(detail, "dtls handshake:"):
+			message += "与中继的加密握手未完成（DTLS）。"
+		case strings.Contains(detail, "sctp client:"):
+			message += "与中继的媒体传输通道未能建立（SCTP）。"
+		case strings.Contains(detail, "datachannel dial:"):
+			message += "中继上的音视频数据通道未能打开。"
+		}
+		if strings.HasPrefix(detail, "relay connect: after 2 attempts:") {
+			return message + "已自动尝试两次。"
+		}
+		return message
 	case strings.HasPrefix(detail, "relay has no "), strings.HasPrefix(detail, "no relay token"), detail == "bad endpoint XOR":
 		return "WhatsApp 提供的语音线路信息不完整，无法建立通话。"
 	case strings.HasPrefix(detail, "relay recv:"), strings.HasPrefix(detail, "relay send "), strings.HasPrefix(detail, "allocate send:"):

@@ -1,0 +1,231 @@
+--- a/relay/relay.go
++++ b/relay/relay.go
+@@ -159,0 +160,6 @@
++	// Only the socket uses the system-selected network address. Signaling and
++	// relay allocation still use the original endpoint supplied for this call.
++	relayAddr, err := systemRelayAddress(ctx, relayAddr)
++	if err != nil {
++		return fail("resolve relay address", err)
++	}
+--- /dev/null
++++ b/relay/relay_address_apple.go
+@@ -0,0 +1,69 @@
++//go:build darwin && cgo
++
++package relay
++
++/*
++#include <arpa/inet.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++
++// Apple recommends AI_DEFAULT for IPv4 literals on a DNS64/NAT64 network.
++// Follow the system's ordering. A native IPv4 result keeps the original route.
++static int relay_system_ipv6(const char *literal, unsigned char *ipv6) {
++	struct addrinfo hints = {0};
++	struct addrinfo *results = NULL;
++	hints.ai_family = AF_UNSPEC;
++	hints.ai_socktype = SOCK_DGRAM;
++	hints.ai_flags = AI_DEFAULT;
++	if (getaddrinfo(literal, NULL, &hints, &results) != 0) {
++		return 0;
++	}
++	int found = 0;
++	for (const struct addrinfo *r = results; r != NULL; r = r->ai_next) {
++		if (r->ai_family == AF_INET) break;
++		if (r->ai_family == AF_INET6 && r->ai_addr != NULL &&
++		    r->ai_addrlen >= sizeof(struct sockaddr_in6)) {
++			const struct sockaddr_in6 *sa = (const struct sockaddr_in6 *)r->ai_addr;
++			if (!IN6_IS_ADDR_V4MAPPED(&sa->sin6_addr)) {
++				memcpy(ipv6, &sa->sin6_addr, sizeof(sa->sin6_addr));
++				found = 1;
++			}
++			break;
++		}
++	}
++	freeaddrinfo(results);
++	return found;
++}
++*/
++import "C"
++
++import (
++	"context"
++	"net"
++	"runtime"
++	"unsafe"
++)
++
++// getaddrinfo can finish after a canceled call. Bound outstanding native
++// lookups and never hold a media socket open while a lookup is running.
++var relayResolverSlots = make(chan struct{}, 2)
++
++func systemRelayAddress(ctx context.Context, addr *net.UDPAddr) (*net.UDPAddr, error) {
++	if runtime.GOOS != "ios" {
++		return addr, ctx.Err()
++	}
++	return resolveNumericRelayAddress(ctx, addr, appleNumericIPv6, relayResolverSlots)
++}
++
++func appleNumericIPv6(literal string) net.IP {
++	s := C.CString(literal)
++	defer C.free(unsafe.Pointer(s))
++	var ip [net.IPv6len]byte
++	if C.relay_system_ipv6(s, (*C.uchar)(unsafe.Pointer(&ip[0]))) == 0 {
++		return nil
++	}
++	return ip[:]
++}
+--- /dev/null
++++ b/relay/relay_address_apple_test.go
+@@ -0,0 +1,17 @@
++//go:build darwin && cgo
++
++package relay
++
++import (
++	"context"
++	"net"
++	"testing"
++)
++
++func TestShengqiaoRelayAddressAppleLibc(t *testing.T) {
++	ep := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 33), Port: 4321}
++	got, err := resolveNumericRelayAddress(context.Background(), ep, appleNumericIPv6, make(chan struct{}, 1))
++	if err != nil || got == nil || got.Port != ep.Port || got.IP.To16() == nil {
++		t.Fatalf("system resolver returned %v, %v", got, err)
++	}
++}
+--- /dev/null
++++ b/relay/relay_address_lookup.go
+@@ -0,0 +1,35 @@
++package relay
++
++import (
++	"context"
++	"net"
++)
++
++func resolveNumericRelayAddress(ctx context.Context, addr *net.UDPAddr, lookup func(string) net.IP, slots chan struct{}) (*net.UDPAddr, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if addr == nil || addr.IP.To4() == nil {
++		return addr, nil
++	}
++	select {
++	case slots <- struct{}{}:
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++	literal := addr.IP.String()
++	result := make(chan net.IP, 1)
++	go func() {
++		defer func() { <-slots }()
++		result <- lookup(literal)
++	}()
++	select {
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	case ip := <-result:
++		if ip.To16() == nil || ip.To4() != nil {
++			return addr, nil
++		}
++		return &net.UDPAddr{IP: ip, Port: addr.Port}, nil
++	}
++}
+--- /dev/null
++++ b/relay/relay_address_lookup_test.go
+@@ -0,0 +1,74 @@
++package relay
++
++import (
++	"context"
++	"errors"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestShengqiaoRelayAddressSelection(t *testing.T) {
++	ctx := context.Background()
++	endpoint := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 33), Port: 3478}
++	// Documentation prefix as a stand-in for a native resolver result.
++	synth := net.ParseIP("2001:db8:1234::c000:221")
++	for _, tc := range []struct {
++		name string
++		ip   net.IP
++		use6 bool
++	}{{"synthesized", synth, true}, {"IPv4 only", endpoint.IP, false}, {"unavailable", nil, false}} {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := resolveNumericRelayAddress(ctx, endpoint, func(literal string) net.IP {
++				if literal != "192.0.2.33" {
++					t.Errorf("resolver received %q", literal)
++				}
++				return tc.ip
++			}, make(chan struct{}, 1))
++			if err != nil || got.Port != 3478 || endpoint.IP.String() != "192.0.2.33" {
++				t.Fatalf("changed logical endpoint or port: %v, %v", got, err)
++			}
++			if tc.use6 && (!got.IP.Equal(synth) || got == endpoint) || !tc.use6 && got != endpoint {
++				t.Fatalf("unexpected socket address: %v", got)
++			}
++		})
++	}
++	v6 := &net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 3478, Zone: "test"}
++	got, err := resolveNumericRelayAddress(ctx, v6, func(string) net.IP {
++		t.Error("existing IPv6 address was looked up")
++		return nil
++	}, make(chan struct{}, 1))
++	if got != v6 || err != nil {
++		t.Fatalf("lost IPv6 address or zone: %v %v", got, err)
++	}
++}
++
++func TestShengqiaoRelayAddressCancellation(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	called, release, returned := make(chan struct{}), make(chan struct{}), make(chan error, 1)
++	defer close(release)
++	endpoint := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 33), Port: 3478}
++	slots := make(chan struct{}, 1)
++	go func() {
++		_, err := resolveNumericRelayAddress(ctx, endpoint, func(string) net.IP {
++			close(called)
++			<-release
++			return nil
++		}, slots)
++		returned <- err
++	}()
++	<-called
++	cancel()
++	select {
++	case err := <-returned:
++		if !errors.Is(err, context.Canceled) {
++			t.Fatalf("got %v after cancellation", err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("canceled caller blocked on resolver")
++	}
++	if len(slots) != 1 {
++		t.Fatal("released a native lookup slot before the lookup completed")
++	}
++}
+--- /dev/null
++++ b/relay/relay_address_other.go
+@@ -0,0 +1,12 @@
++//go:build !darwin || !cgo
++
++package relay
++
++import (
++	"context"
++	"net"
++)
++
++func systemRelayAddress(ctx context.Context, addr *net.UDPAddr) (*net.UDPAddr, error) {
++	return addr, ctx.Err()
++}

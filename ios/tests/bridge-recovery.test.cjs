@@ -251,7 +251,7 @@ test('a local socket interruption is independent of a completed or pending model
     if (completed) page.emit('speechTest', {id:probe.id,language:'ar',done:true,out:{state:'ok'},in:{state:'ok'}});
     page.socket.close();
     assert.match(page.get('connectionNote').textContent, /声桥连接中断/);
-    assert.match(page.get('serviceStatus').textContent, completed ? /上次双向测试通过/ : /尚未测试/);
+    assert.match(page.get('serviceStatus').textContent, completed ? /上次双向测试通过/ : /尚未手动测试/);
     assert.doesNotMatch(page.get('callServiceStatus').textContent, /中断|失败/);
   }
 });

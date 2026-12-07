@@ -8,6 +8,19 @@ import (
 	"github.com/rs/zerolog"
 )
 
+func TestRelayHandshakeErrorKeepsStageAndOmitsAddress(t *testing.T) {
+	for _, tc := range []struct{ stage, description string }{
+		{"bind udp", "网络端口"}, {"dtls handshake", "DTLS"},
+		{"sctp client", "SCTP"}, {"datachannel dial", "数据通道"},
+	} {
+		detail := "relay connect: after 2 attempts: call transport connect: " + tc.stage + ": timeout on private-address"
+		got := transportFailureText(detail)
+		if !strings.Contains(got, tc.description) || !strings.Contains(got, "两次") || strings.Contains(got, "private") {
+			t.Errorf("%s: %q", tc.stage, got)
+		}
+	}
+}
+
 func TestMediaWorkerFailureIsScopedAndRedacted(t *testing.T) {
 	var monitor transportMonitor
 	log := zerolog.New(&monitor).Level(zerolog.WarnLevel)

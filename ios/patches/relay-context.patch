@@ -1,0 +1,246 @@
+--- a/relay/relay.go
++++ b/relay/relay.go
+@@ -3,0 +4 @@
++	"context"
+@@ -129,0 +131,6 @@
++	return ConnectRelayMediaContext(context.Background(), relayAddr, opts...)
++}
++
++// ConnectRelayMediaContext establishes a channel with a cancelable setup.
++// Once it returns successfully, the caller owns the channel independently of ctx.
++func ConnectRelayMediaContext(ctx context.Context, relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChannel, error) {
+@@ -137 +144,5 @@
+-	fail := func(err error) (*RelayMediaChannel, error) {
++	fail := func(stage string, err error) (*RelayMediaChannel, error) {
++		if cause := ctx.Err(); cause != nil {
++			err = cause
++		}
++		err = fmt.Errorf("%s: %w", stage, err)
+@@ -146,4 +157,10 @@
+-	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+-	if err != nil {
+-		lg.Debug().Err(err).Msg("relay media connect failed")
+-		return nil, &CallTransportError{Op: "connect", Err: fmt.Errorf("bind udp: %w", err)}
++	if err := ctx.Err(); err != nil {
++		return fail("bind udp", err)
++	}
++	network := "udp4"
++	if relayAddr.IP.To4() == nil {
++		network = "udp6"
++	}
++	udp, err := net.ListenUDP(network, nil)
++	if err != nil {
++		return fail("bind udp", err)
+@@ -157 +174 @@
+-		return fail(fmt.Errorf("dtls self-signed cert: %w", err))
++		return fail("dtls self-signed cert", err)
+@@ -164 +181 @@
+-		return fail(fmt.Errorf("dtls handshake: %w", err))
++		return fail("dtls handshake", err)
+@@ -166,0 +184,5 @@
++	// ClientWithOptions creates a lazy DTLS connection. Finish its handshake
++	// here so a deadline identifies the failed step and no SCTP worker is started.
++	if err := dtlsConn.HandshakeContext(ctx); err != nil {
++		return fail("dtls handshake", err)
++	}
+@@ -169,0 +192,4 @@
++	// Pion SCTP has no public context-aware constructor. Closing this socket
++	// unblocks DTLS reads and causes the SCTP constructor to return.
++	stop := context.AfterFunc(ctx, func() { _ = udp.Close() })
++	defer stop()
+@@ -172 +198 @@
+-		return fail(fmt.Errorf("sctp client: %w", err))
++		return fail("sctp client", err)
+@@ -185 +211,6 @@
+-		return fail(fmt.Errorf("datachannel dial: %w", err))
++		return fail("datachannel dial", err)
++	}
++	// Detach the cancellation callback before handing the live socket over.
++	if !stop() || ctx.Err() != nil {
++		_ = dc.Close()
++		return fail("datachannel dial", ctx.Err())
+--- /dev/null
++++ b/relay/shengqiao_context_test.go
+@@ -0,0 +1,182 @@
++package relay
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/pion/datachannel"
++	"github.com/pion/dtls/v3"
++	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
++	"github.com/pion/logging"
++	"github.com/pion/sctp"
++)
++
++func expectSetupFailure(t *testing.T, result <-chan error, stage string, cause error) {
++	t.Helper()
++	select {
++	case err := <-result:
++		var transport *CallTransportError
++		if !errors.As(err, &transport) || transport.Op != "connect" || !errors.Is(err, cause) ||
++			!strings.HasPrefix(transport.Err.Error(), stage+":") {
++			t.Fatalf("unexpected setup error: %v", err)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("cancellation did not release the connection attempt")
++	}
++}
++
++func TestShengqiaoRelayContext(t *testing.T) {
++	t.Run("deadline stops unanswered DTLS and releases source port", func(t *testing.T) {
++		blackhole, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer blackhole.Close()
++		ctx, cancel := context.WithTimeout(context.Background(), 550*time.Millisecond)
++		defer cancel()
++		result := make(chan error, 1)
++		go func() {
++			ch, err := ConnectRelayMediaContext(ctx, blackhole.LocalAddr().(*net.UDPAddr))
++			if ch != nil {
++				ch.Close()
++			}
++			result <- err
++		}()
++		buf := make([]byte, 2048)
++		_ = blackhole.SetReadDeadline(time.Now().Add(3 * time.Second))
++		_, source, err := blackhole.ReadFromUDP(buf)
++		if err != nil {
++			t.Fatal(err)
++		}
++		expectSetupFailure(t, result, "dtls handshake", context.DeadlineExceeded)
++		reused, err := net.ListenUDP("udp4", &net.UDPAddr{Port: source.Port})
++		if err != nil {
++			t.Fatalf("source socket still held after timeout: %v", err)
++		}
++		reused.Close()
++	})
++
++	t.Run("cancel while waiting for SCTP", func(t *testing.T) {
++		listener := localDTLSListener(t)
++		initPacket := make(chan error, 1)
++		done := make(chan struct{})
++		defer close(done)
++		go func() {
++			conn, err := listener.Accept()
++			if err == nil {
++				defer conn.Close()
++				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
++				_, err = conn.Read(make([]byte, 4096)) // receives SCTP INIT inside DTLS
++			}
++			initPacket <- err
++			<-done
++		}()
++		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
++		defer cancel()
++		result := make(chan error, 1)
++		go func() {
++			ch, err := ConnectRelayMediaContext(ctx, listener.Addr().(*net.UDPAddr))
++			if ch != nil {
++				ch.Close()
++			}
++			result <- err
++		}()
++		select {
++		case err := <-initPacket:
++			if err != nil {
++				t.Fatal(err)
++			}
++		case <-time.After(6 * time.Second):
++			t.Fatal("test peer received no SCTP INIT")
++		}
++		cancel()
++		expectSetupFailure(t, result, "sctp client", context.Canceled)
++	})
++
++	t.Run("setup cancellation leaves an established channel usable", func(t *testing.T) {
++		listener := localDTLSListener(t)
++		served := make(chan error, 1)
++		done := make(chan struct{})
++		defer close(done)
++		go func() {
++			conn, err := listener.Accept()
++			if err != nil {
++				served <- err
++				return
++			}
++			defer conn.Close()
++			_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
++			assoc, err := sctp.ServerWithOptions(sctp.WithNetConn(conn))
++			if err != nil {
++				served <- err
++				return
++			}
++			defer assoc.Close()
++			dc, err := datachannel.Dial(assoc, 0, &datachannel.Config{
++				Negotiated: true, Label: DataChannelLabel, LoggerFactory: logging.NewDefaultLoggerFactory(),
++			})
++			if err != nil {
++				served <- err
++				return
++			}
++			defer dc.Close()
++			buf := make([]byte, 32)
++			n, err := dc.Read(buf)
++			if err == nil {
++				_, err = dc.Write(buf[:n])
++			}
++			served <- err
++			<-done
++		}()
++		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
++		defer cancel()
++		ch, err := ConnectRelayMediaContext(ctx, listener.Addr().(*net.UDPAddr))
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer ch.Close()
++		cancel()
++		received := make(chan error, 1)
++		go func() {
++			if _, err := ch.Send([]byte("sound-check")); err != nil {
++				received <- err
++				return
++			}
++			buf := make([]byte, 32)
++			n, err := ch.Recv(buf)
++			if err == nil && string(buf[:n]) != "sound-check" {
++				err = fmt.Errorf("incomplete echo: %d bytes", n)
++			}
++			received <- err
++		}()
++		for _, result := range []<-chan error{served, received} {
++			select {
++			case err := <-result:
++				if err != nil {
++					t.Fatal(err)
++				}
++			case <-time.After(6 * time.Second):
++				t.Fatal("local channel did not deliver the echo")
++			}
++		}
++	})
++}
++
++func localDTLSListener(t *testing.T) net.Listener {
++	t.Helper()
++	cert, err := selfsign.GenerateSelfSignedWithDNS("localhost")
++	if err != nil {
++		t.Fatal(err)
++	}
++	listener, err := dtls.ListenWithOptions("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, dtls.WithCertificates(cert))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	return listener
++}

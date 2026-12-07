@@ -63,7 +63,7 @@ function clearSpeechTest(note='') {
 function renderService() {
   const key = $('key').value.trim();
   const language = Array.from($('settingsLanguage').options).find(x => x.value === preferredLanguage)?.textContent || '客户语言';
-  let state = key ? '尚未测试' : '尚未设置';
+  let state = key ? '尚未手动测试' : '尚未设置';
   if (speechTest?.pending) state = '正在测试…';
   else if (speechTest?.verified) state = '上次双向测试通过 · ' + speechTest.time;
   else if (speechTest?.note) state = speechTest.note;
