@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>org.shengqiao.ios.calltest</string>
-<key>CFBundleDisplayName</key><string>声桥测试</string>
+<key>CFBundleDisplayName</key><string>Shengqiao</string>
 <key>CFBundleName</key><string>Shengqiao</string>
 <key>CFBundleExecutable</key><string>Shengqiao</string>
 <key>CFBundlePackageType</key><string>APPL</string>
