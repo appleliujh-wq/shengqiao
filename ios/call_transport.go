@@ -26,6 +26,9 @@ type transportMonitor struct {
 }
 
 const (
+	mediaStarting   = "starting media"
+	allocationWrite = "relay allocation request written"
+	firstControl    = "first relay control packet received"
 	firstAudioWrite = "first RTP sent to relay, outbound media flowing"
 	firstVideoWrite = "first video RTP sent to relay, outbound video flowing"
 	firstRelayMedia = "first RTP-classified packet from relay, relay is bridging the peer's media"
@@ -33,11 +36,46 @@ const (
 )
 
 type relayObservation struct {
-	audioWritten bool
-	videoWritten bool
-	rtpReceived  bool
-	opusSelected bool
-	failure      string
+	mediaStarted      bool
+	allocationWritten bool
+	controlReceived   bool
+	relayNotice       callerNotice
+	transportNotice   callerNotice
+	audioWritten      bool
+	videoWritten      bool
+	rtpReceived       bool
+	opusSelected      bool
+	failure           string
+}
+
+// Sequence numbers are local to this call. A delayed reply for the previous
+// relay must not update the currently selected route.
+type callerNotice struct {
+	sequence uint64
+	state    string
+}
+
+func (n *callerNotice) record(sequence uint64, state string) {
+	if sequence == 0 || sequence < n.sequence {
+		return
+	}
+	if sequence == n.sequence && (state == "pending" || n.state == "ack" || n.state == "reject") {
+		return
+	}
+	n.sequence, n.state = sequence, state
+}
+
+func (n callerNotice) summary() string {
+	switch n.state {
+	case "ack":
+		return "已收到确认回执"
+	case "reject":
+		return "已收到拒绝回执"
+	case "send-error":
+		return "发送失败"
+	default:
+		return "尚无回执"
+	}
 }
 
 func (m *transportMonitor) option() mc.Option {
@@ -83,18 +121,44 @@ func (m *transportMonitor) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	var entry struct {
-		CallID  string `json:"call_id"`
-		Message string `json:"message"`
-		Error   string `json:"error"`
-		Codec   string `json:"codec"`
+		CallID         string `json:"call_id"`
+		Message        string `json:"message"`
+		Error          string `json:"error"`
+		Codec          string `json:"codec"`
+		NoticeSequence uint64 `json:"notice_seq"`
 	}
 	if json.Unmarshal(p, &entry) != nil || entry.CallID == "" {
 		return len(p), nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.callID != "" && m.callID != entry.CallID {
+		return len(p), nil
+	}
 	stats, known := m.calls[entry.CallID]
 	switch entry.Message {
+	case mediaStarting:
+		stats.mediaStarted = true
+	case allocationWrite:
+		stats.allocationWritten = true
+	case firstControl:
+		stats.controlReceived = true
+	case "caller relaylatency pending":
+		stats.relayNotice.record(entry.NoticeSequence, "pending")
+	case "caller relaylatency acknowledged":
+		stats.relayNotice.record(entry.NoticeSequence, "ack")
+	case "caller relaylatency rejected":
+		stats.relayNotice.record(entry.NoticeSequence, "reject")
+	case "caller relay notice send failed":
+		stats.relayNotice.record(entry.NoticeSequence, "send-error")
+	case "caller transport pending":
+		stats.transportNotice.record(entry.NoticeSequence, "pending")
+	case "caller transport acknowledged":
+		stats.transportNotice.record(entry.NoticeSequence, "ack")
+	case "caller transport rejected":
+		stats.transportNotice.record(entry.NoticeSequence, "reject")
+	case "caller transport notice send failed":
+		stats.transportNotice.record(entry.NoticeSequence, "send-error")
 	case firstAudioWrite:
 		stats.audioWritten = true
 	case firstVideoWrite:
@@ -169,7 +233,7 @@ func (m *transportMonitor) waitingEvidence(id string, video bool) string {
 }
 
 func (stats relayObservation) describe(video bool) string {
-	out := "尚未确认本机已向 WhatsApp 中继写入媒体包。"
+	var out string
 	switch {
 	case stats.audioWritten && stats.videoWritten:
 		out = "本机已向 WhatsApp 中继写入语音和视频包。"
@@ -182,9 +246,28 @@ func (stats relayObservation) describe(video bool) string {
 	if video {
 		media = "音视频"
 	}
-	in := "尚未观察到中继返回的 RTP 媒体包。"
-	if stats.rtpReceived {
+	var in string
+	switch {
+	case stats.rtpReceived:
 		in = "中继已返回 RTP 数据，声桥尚未得到可播放的对方" + media + "。"
+	case stats.controlReceived:
+		in = "中继已返回通话控制包，声桥尚未收到对方的" + media + "包。"
+	case out != "":
+		in = "尚未观察到中继返回的通话控制包或对方的" + media + "包。"
+	case stats.allocationWritten:
+		in = "媒体通道已打开。声桥已向中继发送线路申请，尚未观察到返回的通话控制包。"
+	case stats.mediaStarted:
+		in = "声桥已开始连接 WhatsApp 媒体中继，尚未确认通道已打开。"
+	default:
+		in = "声桥尚未确认 WhatsApp 媒体连接已启动。"
+	}
+	if out != "" && !stats.rtpReceived {
+		relay, transport := stats.relayNotice.summary(), stats.transportNotice.summary()
+		if relay == transport {
+			in += "线路通知和传输通知均" + relay + "。"
+		} else {
+			in += "线路通知" + relay + "，传输通知" + transport + "。"
+		}
 	}
 	if stats.opusSelected {
 		in += "本次选择了 Opus，当前通话库尚未完整支持该语音格式。"
@@ -279,7 +362,13 @@ func transportFailureText(detail string) string {
 		return message
 	case strings.HasPrefix(detail, "relay has no "), strings.HasPrefix(detail, "no relay token"), detail == "bad endpoint XOR":
 		return "WhatsApp 提供的语音线路信息不完整，无法建立通话。"
-	case strings.HasPrefix(detail, "relay recv:"), strings.HasPrefix(detail, "relay send "), strings.HasPrefix(detail, "allocate send:"):
+	case strings.HasPrefix(detail, "relay send audio:"):
+		return "声桥向 WhatsApp 中继发送语音包失败，通话已结束。"
+	case strings.HasPrefix(detail, "relay send consent:"):
+		return "声桥向 WhatsApp 中继发送通话控制包失败，通话已结束。"
+	case strings.HasPrefix(detail, "relay send allocation:"), strings.HasPrefix(detail, "allocate send:"):
+		return "声桥向 WhatsApp 中继发送线路申请失败，通话已结束。"
+	case strings.HasPrefix(detail, "relay recv:"), strings.HasPrefix(detail, "relay send "):
 		return "与 WhatsApp 语音中继的收发中断，通话已结束。"
 	default:
 		return "WhatsApp 语音传输已停止，通话已结束。"

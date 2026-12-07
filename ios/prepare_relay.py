@@ -29,6 +29,7 @@ def prepare(build: Path) -> None:
         "outbound-relay.patch", "relay-context.patch", "relay-apple-address.patch",
         "relay-retry.patch", "relay-candidates.patch", "relay-handshake-result.patch",
         "relay-eligible-backup.patch", "relay-web-port.patch", "relay-port-race.patch",
+        "outgoing-media-signaling.patch", "media-control-observation.patch",
     ):
         patch = ios / "patches" / name
         subprocess.run(["git", "apply", "--no-index", "--unidiff-zero", "-p1", str(patch)],

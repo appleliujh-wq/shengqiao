@@ -129,6 +129,7 @@ func TestRelayProgressWaitsForPlaybackAndIsScopedToDial(t *testing.T) {
 	}
 	m.bindCall("target")
 	note("other", firstVideoWrite)
+	log.Warn().Str("call_id", "other").Err(errors.New("relay recv: other-call")).Msg("media ended")
 	note("target", "first authenticated peer SRTCP received")
 	text := m.endText("target", p, "timeout")
 	if live := m.waitingEvidence("target", true); live == "" || !strings.HasSuffix(text, live) ||
@@ -179,6 +180,93 @@ func TestRelayProgressWaitsForPlaybackAndIsScopedToDial(t *testing.T) {
 	if got := m.endText("fresh", p, "timeout"); !strings.Contains(got, "等待对方语音超时") ||
 		!strings.Contains(got, "已返回 RTP") || strings.Contains(got, "视频") {
 		t.Fatalf("voice-only call diagnostics: %q", got)
+	}
+}
+
+func TestRelayProgressWaitsForAnObservedMediaConnection(t *testing.T) {
+	var m transportMonitor
+	m.beginDial()
+	m.bindCall("active")
+	log := zerolog.New(&m)
+	log.Info().Str("call_id", "previous").Msg(mediaStarting)
+	log.Info().Msg(mediaStarting)
+	if got := m.waitingEvidence("active", false); got != "声桥尚未确认 WhatsApp 媒体连接已启动。" {
+		t.Fatalf("no scoped media startup: %q", got)
+	}
+	log.Info().Str("call_id", "active").Msg(mediaStarting)
+	if got := m.waitingEvidence("active", false); got != "声桥已开始连接 WhatsApp 媒体中继，尚未确认通道已打开。" {
+		t.Fatalf("connecting to relay: %q", got)
+	}
+	log.Info().Str("call_id", "active").Msg(allocationWrite)
+	log.Info().Msg(firstControl)
+	log.Info().Str("call_id", "previous").Msg(firstControl)
+	if got := m.waitingEvidence("active", false); got != "媒体通道已打开。声桥已向中继发送线路申请，尚未观察到返回的通话控制包。" {
+		t.Fatalf("local allocation write is not a reply: %q", got)
+	}
+	log.Info().Str("call_id", "active").Msg(firstAudioWrite)
+	if got := m.waitingEvidence("active", false); got != "本机已向 WhatsApp 中继写入语音包。尚未观察到中继返回的通话控制包或对方的语音包。线路通知和传输通知均尚无回执。" {
+		t.Fatalf("audio written without observed control or incoming media: %q", got)
+	}
+	log.Info().Str("call_id", "active").Msg(firstControl)
+	if got := m.waitingEvidence("active", false); got != "本机已向 WhatsApp 中继写入语音包。中继已返回通话控制包，声桥尚未收到对方的语音包。线路通知和传输通知均尚无回执。" {
+		t.Fatalf("control receipt is not audio receipt: %q", got)
+	}
+	log.Info().Str("call_id", "active").Msg(firstRelayMedia)
+	if got := m.waitingEvidence("active", false); !strings.Contains(got, "中继已返回 RTP 数据") || strings.Contains(got, "尚未收到") {
+		t.Fatalf("incoming classified media must supersede earlier waiting messages: %q", got)
+	}
+}
+
+func TestCallerNoticeEvidenceUsesOnlyLatestAttemptOfEachKind(t *testing.T) {
+	var m transportMonitor
+	m.beginDial()
+	log := zerolog.New(&m)
+	note := func(call, message string, seq uint64) {
+		log.Info().Str("call_id", call).Uint64("notice_seq", seq).Str("error", "private").Msg(message)
+	}
+	note("active", "caller relaylatency acknowledged", 1)
+	m.bindCall("active")
+	note("active", firstAudioWrite, 0)
+	check := func(want string) {
+		t.Helper()
+		got := m.waitingEvidence("active", false)
+		if !strings.Contains(got, want) || strings.Contains(got, "private") {
+			t.Fatalf("got %q, missing %q or unexpected data", got, want)
+		}
+	}
+	check("线路通知已收到确认回执，传输通知尚无回执")
+	note("active", "caller relaylatency pending", 2)
+	note("active", "caller relaylatency rejected", 1) // Late answer for primary after fallback.
+	note("active", "caller transport notice send failed", 1)
+	note("other", "caller transport acknowledged", 2)
+	check("线路通知尚无回执，传输通知发送失败")
+	note("active", "caller relay notice send failed", 2)
+	note("active", "caller transport pending", 2)
+	note("active", "caller transport rejected", 0)
+	check("线路通知发送失败，传输通知尚无回执")
+	note("active", "caller relaylatency rejected", 2)
+	note("active", "caller relaylatency pending", 2) // Same attempt cannot revert to pending.
+	note("active", "caller transport rejected", 2)
+	check("线路通知和传输通知均已收到拒绝回执")
+	note("active", "caller transport pending", 3)
+	note("active", "caller transport acknowledged", 3)
+	note("active", "caller transport notice send failed", 3)
+	check("线路通知已收到拒绝回执，传输通知已收到确认回执")
+	note("active", firstRelayMedia, 0)
+	if got := m.waitingEvidence("active", false); strings.Contains(got, "线路通知") {
+		t.Fatalf("old signaling status obscured newly received media: %q", got)
+	}
+}
+
+func TestRelayWriteFailuresNameOnlyTheLocalSendStage(t *testing.T) {
+	for prefix, stage := range map[string]string{
+		"relay send audio:": "语音包", "relay send consent:": "通话控制包",
+		"relay send allocation:": "线路申请", "allocate send:": "线路申请",
+	} {
+		got := transportFailureText(prefix + " private-details")
+		if !strings.Contains(got, "发送"+stage+"失败") || strings.Contains(got, "private") {
+			t.Errorf("wrong or unsafe send stage: %q", got)
+		}
 	}
 }
 

@@ -1,0 +1,250 @@
+diff --git a/engine_media.go b/engine_media.go
+index 329baf6..e4071cd 100644
+--- a/engine_media.go
++++ b/engine_media.go
+@@ -436,7 +436,20 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer ch.Close()
++	var failDirectWrite context.CancelCauseFunc
++	if retry {
++		var finish func()
++		ctx, failDirectWrite, finish = directMediaContext(ctx, ch.Close)
++		defer finish()
++		log.Info().Str("call_id", callID).Msg("relay allocation request written")
++	} else {
++		defer ch.Close()
++	}
++	markControl := sync.OnceFunc(func() {
++		if retry {
++			log.Info().Str("call_id", callID).Msg("first relay control packet received")
++		}
++	})
+ 	allocateState := newGroupRelayAllocateStateWithHBHFEC(
+ 		allocate,
+ 		rd.relayKeyASCII,
+@@ -446,11 +459,14 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 	// Send a consent ping (0x0801) immediately, together with the allocate and BEFORE any
+ 	// RTP. The relay won't forward the peer's media until consent (ping → pong) is
+ 	// established; RTP sent before the first ping is dropped and the relay never bridges.
++	var ptx [12]byte
+ 	{
+-		var ptx [12]byte
+ 		_, _ = rand.Read(ptx[:])
+ 		initPing := stun.BuildWhatsappPing(ptx, log)
+-		_, _ = ch.Send(initPing[:])
++		if _, sendErr := ch.Send(initPing[:]); sendErr != nil && retry {
++			failDirectWrite(fmt.Errorf("relay send consent: %w", sendErr))
++			return context.Cause(ctx)
++		}
+ 		e.c.diag.Emit("stun", map[string]any{
+ 			"event": "consent_ping_sent", "tx_id_hex": hex.EncodeToString(ptx[:]),
+ 			"ping_hex": hex.EncodeToString(initPing[:]),
+@@ -755,10 +771,16 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 					_, sendErr := ch.Send(packet)
+ 					return sendErr
+ 				}); err != nil {
++					if retry && !groupMode.Load() {
++						failDirectWrite(fmt.Errorf("relay send allocation: %w", err))
++					}
+ 					return
+ 				}
+ 			}
+-			_, _ = ch.Send(ping[:])
++			if _, sendErr := ch.Send(ping[:]); sendErr != nil && retry && !groupMode.Load() {
++				failDirectWrite(fmt.Errorf("relay send consent: %w", sendErr))
++				return
++			}
+ 			tickCount++
+ 			e.c.diag.Emit("stun", map[string]any{
+ 				"event": "keepalive", "tick": tickCount,
+@@ -802,6 +824,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 				"payload_len": len(payload), "packet_len": len(packet),
+ 			})
+ 			if _, err := ch.Send(packet); err != nil {
++				if retry && !groupMode.Load() {
++					failDirectWrite(fmt.Errorf("relay send audio: %w", err))
++				}
+ 				return
+ 			}
+ 			if txCount++; txCount == 1 {
+@@ -1019,10 +1044,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid uint64
+ 	for {
+ 		if ctx.Err() != nil {
+-			return ctx.Err()
++			return context.Cause(ctx)
+ 		}
+ 		n, err := ch.Recv(buf)
+ 		if err != nil {
++			if cause := context.Cause(ctx); cause != nil {
++				return cause
++			}
+ 			return fmt.Errorf("relay recv: %w", err)
+ 		}
+ 		currentRosterGeneration, activeReceivers := audioReceivers.ActiveReceiverSnapshot()
+@@ -1075,6 +1103,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 				continue
+ 			}
+ 			if rtcpIn++; rtcpIn == 1 {
++				markControl()
+ 				log.Info().Uint32("ssrc", senderSsrc).Uint32("index", index).Msg("first authenticated peer SRTCP received")
+ 			}
+ 			keyframe := rtp.RtcpRequestsKeyframe(plain, videoSelfSsrc)
+@@ -1096,6 +1125,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 			})
+ 			continue
+ 		case relay.RelayPacketStun:
++			if retry && isDirectControlReply(pkt, allocate, ptx) {
++				markControl()
++			}
+ 			mt, isStun := stun.StunMessageType(pkt)
+ 			if isStun && mt == stun.MsgBindingRequest {
+ 				resp, answered, err := allocateState.SendBindingSuccess(pkt, func(packet []byte) error {
+diff --git a/shengqiao_direct_media.go b/shengqiao_direct_media.go
+new file mode 100644
+index 0000000..164d668
+--- /dev/null
++++ b/shengqiao_direct_media.go
+@@ -0,0 +1,52 @@
++package meowcaller
++
++import (
++	"bytes"
++	"context"
++	"encoding/binary"
++	"sync"
++
++	"github.com/purpshell/meowcaller/stun"
++)
++
++// Unblock the DataChannel reader on local hangup or a terminal sender failure.
++// Once also joins an in-progress close before the owner drops its reference.
++func directMediaContext(parent context.Context, closeChannel func() error) (context.Context, context.CancelCauseFunc, func()) {
++	ctx, cancel := context.WithCancelCause(parent)
++	closeOnce := sync.OnceFunc(func() { _ = closeChannel() })
++	stop := context.AfterFunc(ctx, closeOnce)
++	return ctx, cancel, func() {
++		stop()
++		cancel(nil)
++		closeOnce()
++	}
++}
++
++// Only count a correctly framed response to a request made on this channel.
++// A matching Allocate error is evidence of return traffic as well.
++func isDirectControlReply(packet, allocation []byte, firstPing [12]byte) bool {
++	if len(packet) < 20 || binary.BigEndian.Uint32(packet[4:8]) != 0x2112a442 ||
++		int(binary.BigEndian.Uint16(packet[2:4])) != len(packet)-20 {
++		return false
++	}
++	for body := packet[20:]; len(body) != 0; {
++		if len(body) < 4 {
++			return false
++		}
++		valueLen := int(binary.BigEndian.Uint16(body[2:4]))
++		attrSize := 4 + ((valueLen + 3) &^ 3)
++		if attrSize > len(body) {
++			return false
++		}
++		body = body[attrSize:]
++	}
++	switch binary.BigEndian.Uint16(packet[:2]) {
++	case stun.MsgAllocateSuccess, stun.MsgAllocateError:
++		id, ok := stun.StunTransactionID(allocation)
++		return ok && bytes.Equal(packet[8:20], id)
++	case stun.MsgWhatsappPong:
++		return bytes.Equal(packet[8:20], firstPing[:])
++	default:
++		return false
++	}
++}
+diff --git a/shengqiao_direct_media_test.go b/shengqiao_direct_media_test.go
+new file mode 100644
+index 0000000..3cc557b
+--- /dev/null
++++ b/shengqiao_direct_media_test.go
+@@ -0,0 +1,82 @@
++package meowcaller
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/purpshell/meowcaller/stun"
++)
++
++func TestShengqiaoControlRepliesRequireOurTransactionAndValidFraming(t *testing.T) {
++	allocID, pingID := [12]byte{1}, [12]byte{2}
++	request := stun.EncodeStunRequest(stun.MsgAllocateRequest, allocID, nil, nil, false)
++	response := func(kind uint16, id [12]byte) []byte {
++		return stun.EncodeStunRequest(kind, id, nil, nil, false)
++	}
++	success := response(stun.MsgAllocateSuccess, allocID)
++	badCookie := bytes.Clone(success)
++	badCookie[4] ^= 1
++	badKind := bytes.Clone(success)
++	badKind[0] |= 0x40
++	badTLV := append(bytes.Clone(success), 0, 1, 0, 4)
++	badTLV[3] = 4
++	for _, tc := range []struct {
++		name   string
++		packet []byte
++		want   bool
++	}{
++		{"allocate success", success, true},
++		{"matching rejection", response(stun.MsgAllocateError, allocID), true},
++		{"matching pong", response(stun.MsgWhatsappPong, pingID), true},
++		{"foreign reply", response(stun.MsgAllocateSuccess, pingID), false},
++		{"unmatched pong", response(stun.MsgWhatsappPong, allocID), false},
++		{"third party binding", response(stun.MsgBindingSuccess, allocID), false},
++		{"outgoing packet echoed", request, false},
++		{"short header", success[:19], false},
++		{"trailing bytes", append(bytes.Clone(success), 1), false},
++		{"bad cookie", badCookie, false},
++		{"reserved high bits", badKind, false},
++		{"truncated TLV", badTLV, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := isDirectControlReply(tc.packet, request, pingID); got != tc.want {
++				t.Fatalf("reply matched = %v, want %v", got, tc.want)
++			}
++		})
++	}
++}
++
++func TestShengqiaoDirectMediaFailureUnblocksReadAndPreservesHangup(t *testing.T) {
++	writeFailed := errors.New("relay send audio: closed")
++	for _, hangup := range []bool{false, true} {
++		parent, hangUp := context.WithCancel(context.Background())
++		closed := make(chan struct{})
++		var closes atomic.Int32
++		ctx, fail, finish := directMediaContext(parent, func() error {
++			if closes.Add(1) == 1 {
++				close(closed)
++			}
++			return nil
++		})
++		want := writeFailed
++		if hangup {
++			hangUp()
++			want = context.Canceled
++		}
++		fail(writeFailed)
++		select {
++		case <-closed:
++		case <-time.After(time.Second):
++			t.Fatal("blocked read was not released")
++		}
++		finish()
++		hangUp()
++		if closes.Load() != 1 || !errors.Is(context.Cause(ctx), want) {
++			t.Fatalf("close count = %d, cause = %v", closes.Load(), context.Cause(ctx))
++		}
++	}
++}
