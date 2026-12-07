@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 
@@ -191,7 +192,50 @@ func (stats relayObservation) describe(video bool) string {
 	return out + in
 }
 
+// Only render the fixed path labels and outcomes produced by the relay dialer.
+// The original error after the bracket can contain private connection details.
+func relayRouteFailureText(detail string) string {
+	const fallback = "WhatsApp 媒体中继连接失败。"
+	record, _, ok := strings.Cut(detail, "]:")
+	if !ok || len(record) > 160 {
+		return fallback
+	}
+	paths := map[string]string{
+		"A-offer": "首选中继的分配端口", "A-web": "首选中继的 3480 端口",
+		"B-offer": "备用中继的分配端口", "B-web": "备用中继的 3480 端口",
+	}
+	outcomes := map[string]string{
+		"no-reply": "已发出握手请求，未收到回应", "replied": "已收到回应，握手未完成",
+		"sctp": "已完成加密握手，建立通话连接时失败（SCTP）", "data-channel": "已完成加密握手，打开媒体通道时失败",
+		"no-write": "未确认发出请求", "write-error": "发送出错", "failed": "连接失败",
+	}
+	var labels, messages []string
+	allSilent := true
+	for _, entry := range strings.Split(record, ",") {
+		path, result, _ := strings.Cut(entry, ":")
+		label, description := paths[path], outcomes[result]
+		if label == "" || description == "" {
+			return fallback
+		}
+		if !slices.Contains(labels, label) {
+			labels = append(labels, label)
+		}
+		allSilent = allSilent && result == "no-reply"
+		line := label + description + "。"
+		if !slices.Contains(messages, line) {
+			messages = append(messages, line)
+		}
+	}
+	if allSilent {
+		return "WhatsApp 通话未接通。声桥向" + strings.Join(labels, "、") + "发出了握手请求，均未收到回应。"
+	}
+	return "WhatsApp 通话未接通。" + strings.Join(messages, "")
+}
+
 func transportFailureText(detail string) string {
+	if routes, ok := strings.CutPrefix(detail, "relay connect: routes=["); ok {
+		return relayRouteFailureText(routes)
+	}
 	switch {
 	case detail == "", strings.Contains(detail, "context canceled"), strings.Contains(detail, "call ended during media startup"):
 		return ""

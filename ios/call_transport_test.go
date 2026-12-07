@@ -8,6 +8,38 @@ import (
 	"github.com/rs/zerolog"
 )
 
+func TestRelayRouteStatusShowsOnlyAttemptedPathsAndTheirOwnOutcomes(t *testing.T) {
+	format := func(record string) string {
+		return transportFailureText("relay connect: routes=[" + record + "]: private-address-and-token")
+	}
+	all := format("A-offer:no-reply,A-web:no-reply,B-offer:no-reply,B-web:no-reply")
+	for _, want := range []string{"首选中继的分配端口", "首选中继的 3480 端口", "备用中继的分配端口", "备用中继的 3480 端口", "未收到回应"} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("missing %s in %s", want, all)
+		}
+	}
+	mixed := format("A-offer:no-reply,A-web:replied")
+	if !strings.Contains(mixed, "首选中继的 3480 端口已收到回应") || strings.Contains(mixed, "备用中继") {
+		t.Fatal(mixed)
+	}
+	if strings.Count(format("A-web:no-reply,A-web:no-reply"), "3480") != 1 {
+		t.Fatal("listed the same port twice for an identical result")
+	}
+	later := format("A-offer:no-reply,A-web:sctp,B-web:data-channel")
+	if !strings.Contains(later, "首选中继的 3480 端口已完成加密握手，建立通话连接时失败（SCTP）") ||
+		!strings.Contains(later, "备用中继的 3480 端口已完成加密握手，打开媒体通道时失败") {
+		t.Fatal(later)
+	}
+	for _, record := range []string{"A-web:private-code", "private-address:no-reply", ""} {
+		if got := format(record); got != "WhatsApp 媒体中继连接失败。" {
+			t.Fatalf("exposed unrecognized route record: %s", got)
+		}
+	}
+	if strings.Contains(all, "private") || strings.Contains(mixed, "private") {
+		t.Fatal("unredacted relay detail")
+	}
+}
+
 func TestRelayHandshakeErrorKeepsStageAndOmitsAddress(t *testing.T) {
 	for _, tc := range []struct{ stage, description string }{
 		{"bind udp", "网络端口"}, {"dtls handshake", "DTLS"},
