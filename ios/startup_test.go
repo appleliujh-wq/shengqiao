@@ -42,7 +42,7 @@ func TestPhoneStartupAndLocalAccess(t *testing.T) {
 	}
 	for _, lang := range customerLanguages {
 		option := `<option value="` + lang.Code + `">` + lang.Name + "</option>"
-		if strings.Count(string(body), option) != 2 {
+		if strings.Count(string(body), option) != 3 {
 			t.Fatalf("language %s missing before socket opens", lang.Code)
 		}
 	}
@@ -86,6 +86,27 @@ func TestPhoneStartupAndLocalAccess(t *testing.T) {
 	}
 	if !seen["languages"] || !seen["account"] {
 		t.Fatal("restored view missing initial state")
+	}
+	// No WhatsApp account and no provider credentials: the test control is
+	// available, reports a configuration error and never calls either service.
+	if err := restored.Write(ctx, websocket.MessageText, []byte(`{"cmd":"testSpeech","id":"unlinked","language":"en","key":""}`)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, payload, err := restored.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result speechTestResult
+		if err := json.Unmarshal(payload, &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Kind == "speechTest" {
+			if !result.Done || result.ID != "unlinked" || result.Out.State != "error" || result.In.State != "error" {
+				t.Fatal("unlinked device did not receive a configuration error")
+			}
+			break
+		}
 	}
 }
 

@@ -41,6 +41,11 @@ label { display:block; margin:12px 0 5px; font-size:15px; font-weight:600 }
 .search { margin:9px 0 12px }.search input { background:white }
 .notice { font-size:14px; color:var(--teal); overflow-wrap:anywhere; margin:8px 0 }
 .notice:empty { display:none }.problem { color:#9a342d }
+.keyChoice { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.keyChoice label { display:flex; align-items:center; gap:8px; margin:0; min-height:44px; font-weight:400; }
+.keyChoice input { width:18px; min-height:18px; height:18px; accent-color:var(--teal); }
+.serviceResult { border-top:1px solid var(--line); padding-top:10px; margin-top:14px; }
+.serviceResult strong,.serviceResult span { display:block; margin:3px 0; overflow-wrap:anywhere; }
 .filters { margin:4px 0 8px; gap:4px }.filters button { padding:6px 14px; font-size:14px; min-height:38px }
 .filters [aria-pressed="true"] { background:var(--ink); color:white }
 .person { width:100%; text-align:left; border-radius:0; border-bottom:1px solid var(--line); display:flex; gap:12px; align-items:center; padding:12px 2px; color:var(--ink); }
@@ -59,23 +64,36 @@ details summary { color:var(--teal); font-weight:600; cursor:pointer; min-height
 </style>
 </head>
 <body><main>
-<header><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>声桥</div><button id="accountLink">关联账号</button></header>
+<header><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>声桥</div><button id="accountLink">连接设置</button></header>
 <div id="connectionBar" class="line" hidden><p id="connectionNote" class="small" role="status"></p><button id="reconnect" hidden>重新连接</button></div>
 <section id="home">
   <h1>通话联系人</h1>
+  <p id="homeAccountStatus" class="small">正在读取账号状态…</p>
+  <p id="homeServiceStatus" class="small">火山同传 · 尚未设置</p>
   <div class="languageRow"><label for="homeLanguage">普通话 ⇄ 客户语言</label><select id="homeLanguage">{{range .}}<option value="{{.Code}}">{{.Name}}</option>{{end}}</select></div>
-  <div id="linkPanel" class="panel linkpanel"><h2>连接你的 WhatsApp</h2><p class="small">关联测试号后，即可从同步到声桥的联系人中选择通话对象。</p><div class="actions"><button id="openPair" class="primary">关联测试号</button></div></div>
+  <div id="linkPanel" class="panel linkpanel"><h2>首次使用</h2><p class="small">先测试火山翻译服务，再关联自己的 WhatsApp 测试号。</p><div class="actions"><button id="openPair" class="primary">打开连接设置</button></div></div>
   <div class="line"><div class="row filters"><button id="all" aria-pressed="true">全部</button><button id="recent" aria-pressed="false">最近</button></div><button id="reload" disabled>刷新</button></div>
   <div class="search"><input id="search" type="search" aria-label="搜索联系人" placeholder="搜索姓名或号码" autocomplete="off"></div>
   <p id="contactNote" role="status" class="notice"></p><div id="list"></div><p id="empty" class="empty"></p>
   <details class="entry" id="manual"><summary>用号码拨打</summary><label for="peer">对方的 WhatsApp 号码（含国家区号）</label><input id="peer" type="tel" placeholder="+51 …"><div class="actions"><button id="chooseNumber" class="secondary">选择此号码</button></div><p id="manualError" class="notice problem" role="status"></p></details>
 </section>
 <section id="settings" hidden>
-  <button id="settingsBack">‹ 返回联系人</button><h1>关联账号</h1>
-  <div class="panel"><h2>WhatsApp 测试号</h2><label for="own">自己的号码（含国家区号）</label><input id="own" type="tel" placeholder="+86 …" autocomplete="tel">
-    <div class="actions"><button id="pair" class="primary" disabled>关联或重新连接</button></div>
+  <button id="settingsBack">‹ 返回联系人</button><h1>连接设置</h1>
+  <div class="panel" id="servicePanel"><h2>火山翻译服务</h2>
+    <label for="key">火山同传 API Key</label><input id="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false">
+    <div class="keyChoice" id="keyStorage" hidden><label><input id="rememberKey" type="checkbox">在此 iPhone 记住 Key</label><button id="forgetKey" hidden>忘记此 Key</button></div>
+    <p id="keyStorageNote" class="small" role="status"></p>
+    <div class="languageRow"><label for="settingsLanguage">普通话 ⇄ 客户语言</label><select id="settingsLanguage">{{range .}}<option value="{{.Code}}">{{.Name}}</option>{{end}}</select></div>
+    <button id="testSpeech" class="primary" disabled>测试连接</button>
+    <p class="small">测试会向豆包同声传译 2.0 申请两个翻译会话，无需拨号或开启麦克风。</p>
+    <div class="serviceResult" role="status"><strong id="serviceStatus">尚未设置</strong><span class="small" id="testOut"></span><span class="small" id="testIn"></span></div>
+  </div>
+  <div class="panel"><h2>WhatsApp 测试号</h2><p class="small" id="accountStatus" role="status">正在读取账号状态…</p>
+    <div id="pairFields"><label for="own">自己的号码（含国家区号）</label><input id="own" type="tel" placeholder="+86 …" autocomplete="tel">
+    <div class="actions"><button id="pair" class="secondary" disabled>关联或重新连接</button></div>
+    <p class="small">首次关联请在官方 WhatsApp 确认请求，并输入声桥给出的配对码。已关联的设备可以直接重新连接。</p></div>
     <output id="code"></output><p id="pairStatus" class="notice" role="status"></p>
-    <p class="small">首次关联请在官方 WhatsApp 确认本次请求，并输入声桥给出的配对码。已关联的设备可以直接重新连接。</p>
+    <button id="viewPeople" class="secondary" hidden>查看联系人</button>
   </div>
 </section>
 <section id="call" hidden>
@@ -83,7 +101,7 @@ details summary { color:var(--teal); font-weight:600; cursor:pointer; min-height
   <div class="callhead"><span id="callAvatar" class="avatar" aria-hidden="true"></span><h1 id="callName"></h1><p id="callNumber" class="detail"></p></div>
   <div class="panel"><h2 id="callTitle">选择通话方式</h2>
     <div class="languageRow"><label for="callLanguage">普通话 ⇄ 客户语言</label><select id="callLanguage">{{range .}}<option value="{{.Code}}">{{.Name}}</option>{{end}}</select></div>
-    <details id="keyPanel" open><summary>翻译服务</summary><label for="key">火山同传 API Key</label><input id="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></details>
+    <div class="line"><span id="callServiceStatus" class="small"></span><button id="callService">翻译设置</button></div>
     <p class="small">请戴耳机并保持声桥在前台。双方语音会发送给火山引擎翻译。</p>
     <div class="actions" id="dialActions"><button id="audio" class="primary">语音通话</button><button id="video" class="secondary">视频通话</button></div>
     <div id="stage" hidden><canvas id="remote" aria-label="对方画面"></canvas><video id="local" autoplay muted playsinline aria-label="本机画面"></video></div>

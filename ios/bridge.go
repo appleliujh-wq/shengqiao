@@ -231,8 +231,10 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 	var call *mc.Call
 	var video bool
 	var out, in *speech
+	var probe pendingSpeechTest
 	defer func() {
 		cancel()
+		probe.stop()
 		if call != nil {
 			call.Hangup()
 		}
@@ -376,11 +378,17 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 			}
 			continue
 		}
-		var q struct{ Cmd, Number, Target, Key, Mode, Language string }
+		var q struct{ Cmd, ID, Number, Target, Key, Mode, Language string }
 		if json.Unmarshal(b, &q) != nil {
 			continue
 		}
 		switch q.Cmd {
+		case "testSpeech":
+			probe.start(ctx, astEndpoint, q.ID, q.Key, q.Language, call != nil, send)
+		case "cancelSpeechTest":
+			if q.ID == probe.id {
+				probe.stop()
+			}
 		case "contacts":
 			owner := account()
 			if owner == "" || revoked || h.wa.Store.Contacts == nil {
@@ -422,6 +430,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 				notify("error", "请选择列表中的客户语言后重拨")
 				continue
 			}
+			probe.stop()
 			notify("status", "正在连接普通话与"+language.Name+"双向翻译")
 			out, in, e = openSpeechPair(ctx, astEndpoint, q.Key, language)
 			if e != nil {

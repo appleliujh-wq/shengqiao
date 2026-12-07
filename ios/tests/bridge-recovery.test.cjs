@@ -45,10 +45,11 @@ function openPage(hash, previousState = null) {
   class Option {
     constructor(text, value) { this.textContent = text; this.value = value; }
   }
-  for (const id of ['homeLanguage', 'callLanguage']) {
+  for (const id of ['homeLanguage', 'callLanguage', 'settingsLanguage']) {
     for (const { code, name } of languages) get(id).add(new Option(name, code));
   }
   let socket;
+  const commands = [];
   class WebSocket {
     static OPEN = 1;
     constructor(url) {
@@ -56,7 +57,7 @@ function openPage(hash, previousState = null) {
       this.readyState = 1;
       socket = this;
     }
-    send() {}
+    send(value) { commands.push(JSON.parse(value)); }
     close() { this.readyState = 3; this.onclose?.({}); }
   }
   const window = { scrollTo() {}, addEventListener() {} };
@@ -67,7 +68,7 @@ function openPage(hash, previousState = null) {
   });
   socket?.onopen?.({});
   const emit = (kind, fields = {}) => socket.onmessage({ data: JSON.stringify({ kind, ...fields }) });
-  return { get, socket, history, location, emit };
+  return { get, socket, history, location, emit, commands };
 }
 
 function openCustomer(page) {
@@ -122,4 +123,37 @@ test('offline contacts remain visible only for the current account', () => {
   page.emit('account', { text: '200@s.whatsapp.net' });
   page.emit('contacts', { account: '100@s.whatsapp.net', contacts: [customer] });
   assert.equal(page.get('list').children.length, 0);
+});
+
+test('checking both translation directions works before pairing, and changing settings invalidates the result', () => {
+  const page = openPage('#' + ticket);
+  page.emit('languages', { languages });
+  page.emit('account', { text: '' });
+  assert.equal(page.get('settings').hidden, false);
+  page.get('key').value = 'test-service-fixture';
+  page.get('key').oninput();
+  const selection = page.get('settingsLanguage');
+  selection.value = 'ar';
+  selection.onchange();
+  assert.equal(page.commands.some(c => c.cmd === 'testSpeech'), false);
+  page.get('testSpeech').onclick();
+  const probe = page.commands.at(-1);
+  assert.deepEqual([probe.cmd, probe.language, probe.key], ['testSpeech', 'ar', 'test-service-fixture']);
+  const update = (id, incoming) => page.emit('speechTest', {
+    id, language: 'ar', done: true, out: {state:'ok'}, in: incoming
+  });
+  update(probe.id, {state:'error', message:'测试服务拒绝连接'});
+  assert.match(page.get('testIn').textContent, /测试服务拒绝连接/);
+  assert.match(page.get('testOut').textContent, /已连通/);
+  page.get('testSpeech').onclick();
+  const retry = page.commands.at(-1);
+  assert.notEqual(retry.id, probe.id);
+  update(probe.id, {state:'ok'});
+  assert.equal(page.get('testSpeech').disabled, true);
+  update(retry.id, {state:'ok'});
+  assert.match(page.get('serviceStatus').textContent, /通过/);
+  selection.value = 'es';
+  selection.onchange();
+  assert.doesNotMatch(page.get('serviceStatus').textContent, /通过/);
+  assert.equal(page.commands.some(c => c.cmd === 'pair' || c.cmd === 'dial'), false);
 });

@@ -9,10 +9,14 @@ let page = 'home', people = [], recentOnly = false, visibleCount = 50;
 let selected = null, call = null, contactTimer, loading = false, refreshPending = false;
 let awaitingEnd = false;
 let preferredLanguage = 'es';
-const languageSelectors = [$('homeLanguage'), $('callLanguage')];
+let settingsReturn = 'home';
+let testId = 0, testTimer, speechTest;
+const vault = window.webkit?.messageHandlers?.shengqiaoKey;
+let keyEdited = false, keyStored = false, vaultBusy = false;
+const languageSelectors = [$('homeLanguage'), $('callLanguage'), $('settingsLanguage')];
 const digits = text => text.trim().replace(/^\+/, '').replace(/[\s()-]/g, '');
 const validPhone = text => /^[1-9]\d{6,14}$/.test(text);
-const textAt = (id, text) => { $(id).textContent = text; };
+const textAt = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
 
 function showPage(next) {
   page = next;
@@ -21,8 +25,10 @@ function showPage(next) {
   window.scrollTo(0,0);
 }
 function selectLanguage(code) {
+  if (preferredLanguage !== code) clearSpeechTest();
   preferredLanguage = code;
   for (const select of languageSelectors) select.value = code;
+  updateControls();
 }
 function populateLanguages(languages, emptyLabel) {
   for (const select of languageSelectors) {
@@ -34,25 +40,133 @@ function populateLanguages(languages, emptyLabel) {
     const preferred = languages.find(language => language.code === preferredLanguage);
     const fallback = languages.find(language => language.code === 'es') || languages[0];
     selectLanguage((preferred || fallback).code);
+  } else clearSpeechTest();
+}
+function openSettings() {
+  settingsReturn = page === 'call' && selected ? 'call' : 'home';
+  showPage('settings');
+}
+function clearSpeechTest(note='') {
+  if (speechTest?.pending) send({cmd:'cancelSpeechTest',id:speechTest.id});
+  clearTimeout(testTimer);
+  speechTest = note ? {note} : null;
+}
+function renderService() {
+  const key = $('key').value.trim();
+  const language = Array.from($('settingsLanguage').options).find(x => x.value === preferredLanguage)?.textContent || '客户语言';
+  let state = key ? '尚未测试' : '尚未设置';
+  if (speechTest?.pending) state = '正在测试…';
+  else if (speechTest?.verified) state = '双向连接测试通过 · ' + speechTest.time;
+  else if (speechTest?.note) state = speechTest.note;
+  textAt('serviceStatus',state);
+  textAt('homeServiceStatus','火山同传 · ' + state);
+  textAt('callServiceStatus','火山同传 · ' + state);
+  for (const [id, label, result] of [['testOut','普通话 → ' + language,speechTest?.out],['testIn',language + ' → 普通话',speechTest?.in]]) {
+    const status = result?.state === 'ok' ? '已连通' : result?.state === 'error' ? result.message || '连接失败' : speechTest?.pending ? '测试中…' : '未测试';
+    textAt(id,label + '　' + status);
+    $(id).classList.toggle('problem',result?.state === 'error');
   }
+  $('serviceStatus').classList.toggle('problem',!!speechTest?.note);
+  $('testSpeech').disabled = !key || !$('settingsLanguage').value || socket?.readyState !== 1 || !!call || !!speechTest?.pending;
+  textAt('testSpeech',speechTest?.pending ? '正在测试…' : '测试连接');
+  $('keyStorage').hidden = !vault;
+  $('forgetKey').hidden = !keyStored;
+  $('rememberKey').disabled = $('forgetKey').disabled = vaultBusy || !!call;
+}
+function testSpeech() {
+  const key = $('key').value.trim(), language = $('settingsLanguage').value;
+  if (!key || !language || call || speechTest?.pending) return;
+  const id = String(++testId);
+  if (!send({cmd:'testSpeech',id,key,language})) {
+    clearSpeechTest('声桥连接中断，请重连后再测。');
+  } else {
+    speechTest = {id,language,pending:true};
+    testTimer = setTimeout(() => {
+      if (speechTest?.id !== id || !speechTest.pending) return;
+      clearSpeechTest('测试超时，请检查网络后重试。');
+      updateControls();
+    },30000);
+  }
+  updateControls();
+}
+function receiveSpeechTest(data) {
+  if (!speechTest?.pending || data.id !== speechTest.id || data.language !== speechTest.language) return;
+  speechTest.out = data.out;
+  speechTest.in = data.in;
+  if (!data.done) return;
+  clearTimeout(testTimer);
+  speechTest.pending = false;
+  speechTest.verified = data.out?.state === 'ok' && data.in?.state === 'ok';
+  if (speechTest.verified) {
+    speechTest.time = new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+    if ($('rememberKey').checked) storeKey();
+  } else {
+    speechTest.note = data.out?.state === 'ok' || data.in?.state === 'ok' ? '仅一个方向连接成功' : '连接测试失败';
+  }
+}
+async function loadKey() {
+  if (!vault) return;
+  vaultBusy = true; updateControls();
+  try {
+    const saved = await vault.postMessage({action:'read'});
+    keyStored = typeof saved === 'string' && !!saved;
+    if (keyStored && !keyEdited) {
+      $('key').value = saved;
+      $('rememberKey').checked = true;
+      textAt('keyStorageNote','已从此 iPhone 的钥匙串读取。');
+    }
+  } catch { textAt('keyStorageNote','读取钥匙串失败，仍可手动填写。'); }
+  finally { vaultBusy = false; updateControls(); }
+}
+async function storeKey() {
+  if (!vault || vaultBusy || !$('rememberKey').checked || !speechTest?.verified) return;
+  const key = $('key').value.trim();
+  vaultBusy = true; updateControls();
+  try {
+    await vault.postMessage({action:'save',key});
+    keyStored = true;
+    textAt('keyStorageNote',key === $('key').value.trim() ? '此 iPhone 已记住已验证的 Key。' : '已保存上次通过测试的 Key，当前输入仍需测试。');
+  } catch { textAt('keyStorageNote','保存失败，本次仍可使用；可重新测试后保存。'); }
+  finally { vaultBusy = false; updateControls(); }
+}
+async function forgetKey(clearField) {
+  if (!vault || vaultBusy) return;
+  vaultBusy = true; updateControls();
+  try {
+    await vault.postMessage({action:'delete'});
+    keyStored = false;
+    $('rememberKey').checked = false;
+    if (clearField) { keyEdited = true; $('key').value = ''; clearSpeechTest(); }
+    textAt('keyStorageNote',clearField ? '已忘记此 Key。' : '仅在本次使用。');
+  } catch {
+    $('rememberKey').checked = keyStored;
+    textAt('keyStorageNote','删除已记住的 Key 失败，请重试。');
+  } finally { vaultBusy = false; updateControls(); }
 }
 function updateControls() {
   const online = socket?.readyState === 1;
   const hasAccount = !!account || linked;
   $('accountLink').hidden = page !== 'home';
-  textAt('accountLink', hasAccount ? '账号设置' : '关联账号');
+  textAt('settingsBack',settingsReturn === 'call' && selected ? '‹ 返回通话' : '‹ 返回联系人');
+  const accountStatus = linked ? 'WhatsApp 已连接' : account ? 'WhatsApp 已关联，等待连接。' : account === null ? '正在读取账号状态…' : '尚未关联 WhatsApp';
+  textAt('accountStatus',accountStatus);
+  textAt('homeAccountStatus',accountStatus);
+  $('pairFields').hidden = linked;
+  $('viewPeople').hidden = !linked || settingsReturn === 'call';
   $('linkPanel').hidden = hasAccount || account === null;
   $('pair').disabled = pairing || !!call || !online;
   $('reload').disabled = !hasAccount || !online || loading;
   $('chooseNumber').disabled = !hasAccount;
   const hasLanguage = !!$('homeLanguage').value;
   for (const select of languageSelectors) select.disabled = !hasLanguage || !!call || awaitingEnd;
-  $('audio').disabled = $('video').disabled = !online || checking || !linked || !selected || !hasLanguage || !!call || awaitingEnd;
+  $('audio').disabled = $('video').disabled = !online || checking || !linked || !selected || !hasLanguage || !!call || awaitingEnd || !!speechTest?.pending;
   $('key').disabled = !!call;
+  $('callService').disabled = !!call || awaitingEnd;
   $('callBack').disabled = !!call;
   $('dialActions').hidden = !!call;
   $('hangup').hidden = !call;
   $('stage').hidden = call?.mode !== 'video';
+  renderService();
 }
 function send(command) {
   if (socket?.readyState !== 1) return false;
@@ -159,7 +273,6 @@ function choose(person) {
   textAt('callAvatar',initials(person));
   textAt('status','');
   textAt('callTitle','选择通话方式');
-  $('keyPanel').open = !$('key').value.trim();
   $('captions').hidden = true;
   showPage('call');
 }
@@ -179,8 +292,12 @@ function receiveEvent(data) {
     case 'languages':
       populateLanguages(data.languages || [], '暂无可用语言');
       break;
+    case 'speechTest':
+      receiveSpeechTest(data);
+      break;
     case 'account': {
       const next = text || '';
+      const firstAccount = account === null;
       if (next !== account) {
         linked = false;
         people = []; selected = null; loading = refreshPending = false;
@@ -190,6 +307,7 @@ function receiveEvent(data) {
         account = next;
         renderContacts();
       }
+      if (firstAccount && !next && page === 'home') openSettings();
       if (!linked) connectionNote(account ? '正在连接 WhatsApp，可以先选联系人和语言。' : '', !!account);
       if (account && !loading) requestContacts();
       break;
@@ -202,7 +320,6 @@ function receiveEvent(data) {
       linked = true; pairing = false;
       connectionNote('');
       textAt('code',''); setPairStatus(text);
-      if(page==='settings') showPage('home');
       if (!loading) requestContacts();
       break;
     case 'offline':
@@ -242,6 +359,7 @@ function receiveEvent(data) {
   updateControls();
 }
 function resetConnectionState() {
+  if (speechTest?.pending || speechTest?.verified) clearSpeechTest('声桥连接已中断，请重新测试。');
   clearTimeout(reconnectTimer);
   clearTimeout(probeTimer);
   clearTimeout(contactTimer);
@@ -438,12 +556,12 @@ async function prepare(current) {
   current.mic.connect(current.capture); current.capture.connect(current.muted); current.muted.connect(ctx.destination);
 }
 async function dial(mode) {
-  if (!selected || !linked || checking || socket?.readyState !== 1 || call || awaitingEnd) return;
+  if (!selected || !linked || checking || socket?.readyState !== 1 || call || awaitingEnd || speechTest?.pending) return;
   const language = $('callLanguage').selectedOptions[0];
   if (!language?.value) return;
   const key=$('key').value.trim();
   if(!key) {
-    $('keyPanel').open=true; $('key').focus(); textAt('status','先输入火山同传 API Key，再发起通话。'); return;
+    openSettings(); $('key').focus(); return;
   }
   const current={mode,language:language.value,keyframe:true,nextPlay:0,dialSent:false,sending:false};
   call=current;
@@ -451,7 +569,7 @@ async function dial(mode) {
   textAt('status',mode==='audio'?'正在开启麦克风…':'正在开启麦克风和摄像头…');
   textAt('out','等待发言'); textAt('in','等待对方发言');
   textAt('outLanguage','客户听到的' + language.textContent);
-  $('captions').hidden=false; $('keyPanel').open=false; updateControls();
+  $('captions').hidden=false; updateControls();
   try {
     await prepare(current);
     if(call!==current) return;
@@ -467,8 +585,24 @@ function changeFilter(recent) {
   recentOnly=recent; visibleCount=50; renderContacts();
 }
 for (const select of languageSelectors) select.onchange = () => selectLanguage(select.value);
-$('openPair').onclick=$('accountLink').onclick=()=>showPage('settings');
-$('settingsBack').onclick=$('callBack').onclick=()=>showPage('home');
+$('openPair').onclick=$('accountLink').onclick=$('callService').onclick=openSettings;
+$('settingsBack').onclick=()=>showPage(settingsReturn === 'call' && selected ? 'call' : 'home');
+$('viewPeople').onclick=$('callBack').onclick=()=>showPage('home');
+$('testSpeech').onclick=testSpeech;
+$('key').oninput=()=>{
+  keyEdited=true;
+  clearSpeechTest();
+  textAt('keyStorageNote',$('rememberKey').checked ? '通过测试后将记住当前 Key。' : '');
+  updateControls();
+};
+$('rememberKey').onchange=()=>{
+  if ($('rememberKey').checked) {
+    if (speechTest?.verified) storeKey();
+    else textAt('keyStorageNote','通过测试后将记住当前 Key。');
+  } else if (keyStored) forgetKey(false);
+  else textAt('keyStorageNote','仅在本次使用。');
+};
+$('forgetKey').onclick=()=>forgetKey(true);
 $('recent').onclick=()=>changeFilter(true);
 $('all').onclick=()=>changeFilter(false);
 $('search').oninput=()=>{visibleCount=50;renderContacts();};
@@ -501,3 +635,4 @@ window.addEventListener('pageshow',event=>{ if(event.persisted) checkConnection(
 document.addEventListener('visibilitychange',checkConnection);
 showPage('home');
 connect();
+loadKey();

@@ -93,6 +93,76 @@ func customerLanguage(code string) (callLanguage, bool) {
 
 const astEndpoint = "wss://openspeech.bytedance.com/api/v4/ast/v2/translate"
 
+func speechHTTPFailure(status int) error {
+	hint := "请稍后重试。"
+	switch status {
+	case http.StatusUnauthorized:
+		hint = "请检查豆包语音 API Key 是否正确、有效。"
+	case http.StatusForbidden, http.StatusPaymentRequired:
+		hint = "请确认该 Key 有同声传译 2.0 权限，并检查账户可用额度。"
+	case http.StatusTooManyRequests:
+		hint = "请检查同传并发额度，结束其他会话后重试。"
+	case http.StatusBadRequest:
+		hint = "请检查所选语言及同传服务配置。"
+	}
+	return fmt.Errorf("火山引擎返回 HTTP %d。%s", status, hint)
+}
+
+func checkSpeechStart(frame []byte, sessionID string) error {
+	event, _, _, err := response(frame)
+	if err != nil {
+		return errors.New("无法识别火山引擎的会话响应，请重试。")
+	}
+	var status uint64
+	for len(frame) > 0 {
+		n, typ, k := protowire.ConsumeTag(frame)
+		frame = frame[k:]
+		size := protowire.ConsumeFieldValue(n, typ, frame)
+		if n == 1 && typ == protowire.BytesType {
+			meta, _ := protowire.ConsumeBytes(frame)
+			for len(meta) > 0 {
+				field, tagType, head := protowire.ConsumeTag(meta)
+				if head < 0 {
+					return errors.New("火山引擎返回了无效的会话信息，请重试。")
+				}
+				meta = meta[head:]
+				length := protowire.ConsumeFieldValue(field, tagType, meta)
+				if length < 0 {
+					return errors.New("火山引擎返回了无效的会话信息，请重试。")
+				}
+				switch {
+				case field == 1 && tagType == protowire.BytesType:
+					id, _ := protowire.ConsumeString(meta)
+					if id != "" && id != sessionID {
+						return errors.New("火山引擎返回了其他会话的响应，请重试。")
+					}
+				case field == 3 && tagType == protowire.VarintType:
+					status, _ = protowire.ConsumeVarint(meta)
+				}
+				meta = meta[length:]
+			}
+		}
+		frame = frame[size:]
+	}
+	if status != 0 && status != 20000000 {
+		return fmt.Errorf("火山引擎拒绝启动同传（服务码 %d），请检查服务配置或稍后重试。", status)
+	}
+	if event != 150 {
+		return fmt.Errorf("火山引擎未确认同传会话（事件 %d），请稍后重试。", event)
+	}
+	return nil
+}
+
+func speechNetworkFailure(ctx context.Context) error {
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		return errors.New("连接火山引擎超时，请检查网络后重试。")
+	case context.Canceled:
+		return errors.New("连接测试已取消。")
+	}
+	return errors.New("与火山引擎的连接失败，请检查网络后重试。")
+}
+
 func openSpeechPair(ctx context.Context, endpoint, key string, language callLanguage) (*speech, *speech, error) {
 	out, err := openSpeech(ctx, endpoint, key, "zh", language.Code)
 	if err != nil {
@@ -115,9 +185,9 @@ func openSpeech(ctx context.Context, endpoint, key, from, to string) (*speech, e
 	c, r, e := websocket.Dial(timeout, endpoint, &websocket.DialOptions{HTTPHeader: h})
 	if e != nil {
 		if r != nil {
-			return nil, fmt.Errorf("火山引擎 HTTP %d", r.StatusCode)
+			return nil, speechHTTPFailure(r.StatusCode)
 		}
-		return nil, errors.New("连接火山引擎失败")
+		return nil, speechNetworkFailure(timeout)
 	}
 	s := &speech{c, nonce(), make(chan []byte, 48)}
 	opts := join(str(1, "s2s"), str(2, from), str(3, to))
@@ -125,15 +195,19 @@ func openSpeech(ctx context.Context, endpoint, key, from, to string) (*speech, e
 		opts = join(opts, str(4, "zh_female_vv_uranus_bigtts"), str(8, "seed-tts-2.0"))
 	}
 	init := join(request(s.id, 100), field(4, join(str(4, "wav"), str(5, "raw"), integer(7, 16000), integer(8, 16), integer(9, 1))), field(5, join(str(4, "pcm"), integer(7, 16000))), field(6, opts))
-	if e = c.Write(timeout, websocket.MessageBinary, init); e == nil {
-		var b []byte
-		_, b, e = c.Read(timeout)
-		if e == nil {
-			ev, _, _, parse := response(b)
-			if parse != nil || ev != 150 {
-				e = fmt.Errorf("火山引擎未确认会话（事件 %d）", ev)
-			}
-		}
+	if e = c.Write(timeout, websocket.MessageBinary, init); e != nil {
+		c.CloseNow()
+		return nil, speechNetworkFailure(timeout)
+	}
+	typ, frame, e := c.Read(timeout)
+	if e != nil {
+		c.CloseNow()
+		return nil, speechNetworkFailure(timeout)
+	}
+	if typ != websocket.MessageBinary {
+		e = errors.New("火山引擎返回了无效的同传协议，请重试。")
+	} else {
+		e = checkSpeechStart(frame, s.id)
 	}
 	if e != nil {
 		c.CloseNow()
