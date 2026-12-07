@@ -38,6 +38,15 @@ func TestRelayHandshakeObservationShowsOnlyTheReportedResult(t *testing.T) {
 			t.Errorf("retry status %s: %q", marker, got)
 		}
 	}
+	for marker, want := range map[string]string{
+		"alternate=true: web-port-fallback": "第二次已改用同一中继的通话端口（UDP 3480）",
+		"alternate=false: already-web-port": "两次均使用同一中继的通话端口（UDP 3480）",
+	} {
+		got := transportFailureText("relay connect: after 2 attempts: " + marker + ": dtls handshake: dtls-no-reply: private-host")
+		if !strings.Contains(got, want) || !strings.Contains(got, "未收到所选中继的回应") || strings.Contains(got, "private") {
+			t.Errorf("incorrect port retry result: %s", got)
+		}
+	}
 }
 
 func TestMediaWorkerFailureIsScopedAndRedacted(t *testing.T) {

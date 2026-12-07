@@ -1,0 +1,147 @@
+--- a/engine.go
++++ b/engine.go
+@@ -1513,6 +1513,9 @@
+-	relayID     uint32
+-	relayName   string
+-	tokenID     uint32
+-	authTokenID uint32
+-	isFNA       bool
+-	addresses   []relayAddress
++	relayID   uint32
++	relayName string
++	tokenID   uint32
++	// A te2 can bind this address to a separate cross-region media token.
++	// Keep these optional bindings for directly dialed calls only.
++	outgoingTokenIDs []uint32
++	authTokenID      uint32
++	isFNA            bool
++	addresses        []relayAddress
+@@ -1662,0 +1666,11 @@
++		if x := child.AttrGetter().OptionalString("xtoken_id"); x != "" {
++			// Explicit cross-region grants cannot borrow an implicit token 0.
++			// An empty non-nil list signifies no valid token on this te2.
++			ep.outgoingTokenIDs = make([]uint32, 0, 2)
++			if n, err := strconv.ParseUint(child.AttrGetter().OptionalString("token_id"), 10, 32); err == nil {
++				ep.outgoingTokenIDs = append(ep.outgoingTokenIDs, uint32(n))
++			}
++			if n, err := strconv.ParseUint(x, 10, 32); err == nil && (len(ep.outgoingTokenIDs) == 0 || ep.outgoingTokenIDs[0] != uint32(n)) {
++				ep.outgoingTokenIDs = append(ep.outgoingTokenIDs, uint32(n))
++			}
++		}
+--- a/engine_media.go
++++ b/engine_media.go
+@@ -121,2 +121 @@
+-	for i := range rd.endpoints {
+-		ep := &rd.endpoints[i]
++	addBound := func(ep *relayEndpoint) {
+@@ -124 +123 @@
+-			continue
++			return
+@@ -129,0 +129,12 @@
++		}
++	}
++	for i := range rd.endpoints {
++		ep := &rd.endpoints[i]
++		if ep.outgoingTokenIDs == nil {
++			addBound(ep)
++			continue
++		}
++		for _, id := range ep.outgoingTokenIDs {
++			bound := *ep
++			bound.tokenID = id
++			addBound(&bound)
+@@ -157,0 +169,3 @@
++		if candidate.endpoint.isFNA {
++			continue
++		}
+@@ -164,3 +178,3 @@
+-		// Only switch allocations for a separately advertised outbound relay.
+-		if other.endpoint == nil && !candidate.endpoint.isFNA && candidate.endpoint.authTokenID != 0 &&
+-			(candidate.endpoint.relayID != 0 || candidate.endpoint.relayName != "") {
++		// A relaylatency auth token and descriptive relay name/ID are optional
++		// for media. Every entry here already has its own usable media token.
++		if other.endpoint == nil {
+--- a/shengqiao_failover_loopback_test.go
++++ b/shengqiao_failover_loopback_test.go
+@@ -5,0 +6 @@
++	"encoding/binary"
+@@ -14,0 +16 @@
++	waBinary "github.com/polymorfa/hypermeow/binary"
+@@ -71 +73 @@
+-	endpoint := func(id uint32, addr net.Addr) relayEndpoint {
++	endpoint := func(attrs waBinary.Attrs, addr net.Addr) waBinary.Node {
+@@ -73,2 +75,4 @@
+-		return relayEndpoint{relayID: id, tokenID: id, authTokenID: id,
+-			addresses: []relayAddress{{ipv4: udp.IP.String(), port: uint16(udp.Port)}}}
++		data := make([]byte, 6)
++		copy(data, udp.IP.To4())
++		binary.BigEndian.PutUint16(data[4:], uint16(udp.Port))
++		return waBinary.Node{Tag: "te2", Attrs: attrs, Content: data}
+@@ -78,2 +82,7 @@
+-	rd := &relayData{relayKeyASCII: key, relayTokens: tokens,
+-		endpoints: []relayEndpoint{endpoint(1, silent.LocalAddr()), endpoint(2, listener.Addr())}}
++	rd := parseRelayData(&waBinary.Node{Tag: "relay", Content: []waBinary.Node{
++		{Tag: "key", Content: key},
++		{Tag: "token", Attrs: waBinary.Attrs{"id": "1"}, Content: tokens[1]},
++		{Tag: "token", Attrs: waBinary.Attrs{"id": "2"}, Content: tokens[2]},
++		endpoint(waBinary.Attrs{"token_id": "1"}, silent.LocalAddr()),
++		endpoint(waBinary.Attrs{"xtoken_id": "2", "auth_token_id": "0"}, listener.Addr()),
++	}})
+--- /dev/null
++++ b/shengqiao_relay_grants_test.go
+@@ -0,0 +1,55 @@
++package meowcaller
++
++import (
++	"slices"
++	"testing"
++
++	waBinary "github.com/polymorfa/hypermeow/binary"
++)
++
++func TestShengqiaoBackupExcludesFNAAndSharedSocket(t *testing.T) {
++	first := relayEndpoint{tokenID: 1, addresses: []relayAddress{{ipv4: "192.0.2.1", port: 3478}}}
++	fna := relayEndpoint{tokenID: 2, isFNA: true, addresses: []relayAddress{{ipv4: "192.0.2.2", port: 3478}}}
++	sameSocket := relayEndpoint{tokenID: 2, addresses: first.addresses}
++	rd := &relayData{relayTokens: [][]byte{nil, {1}, {2}}, endpoints: []relayEndpoint{first, fna, sameSocket}}
++	routes := outgoingMediaCandidates(rd)
++	if got := retryMediaCandidate(routes[0], routes); got != routes[0] {
++		t.Fatal("retried with an FNA-only endpoint or the same socket under another credential")
++	}
++}
++
++func TestShengqiaoOutgoingRelayTokenGrants(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		attrs waBinary.Attrs
++		want  []uint32
++	}{
++		{"ordinary implicit zero", waBinary.Attrs{}, []uint32{0}},
++		{"cross region only", waBinary.Attrs{"xtoken_id": "2"}, []uint32{2}},
++		{"normal and cross region", waBinary.Attrs{"token_id": "0", "xtoken_id": "2"}, []uint32{0, 2}},
++		{"shared token", waBinary.Attrs{"token_id": "2", "xtoken_id": "2"}, []uint32{2}},
++		{"absent normal grant", waBinary.Attrs{"token_id": "1", "xtoken_id": "2"}, []uint32{2}},
++		{"empty cross region slot", waBinary.Attrs{"xtoken_id": "1"}, nil},
++		{"out of range cross region slot", waBinary.Attrs{"xtoken_id": "4"}, nil},
++		{"invalid cross region grant", waBinary.Attrs{"xtoken_id": "bad"}, nil},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			rd := parseRelayData(&waBinary.Node{Tag: "relay", Content: []waBinary.Node{
++				{Tag: "token", Attrs: waBinary.Attrs{"id": "0"}, Content: []byte("local-only")},
++				{Tag: "token", Attrs: waBinary.Attrs{"id": "2"}, Content: []byte("cross-region-only")},
++				{Tag: "te2", Attrs: tc.attrs, Content: []byte{192, 0, 2, 1, 0x0d, 0x96}},
++			}})
++			var got []uint32
++			for _, c := range outgoingMediaCandidates(rd) {
++				got = append(got, c.endpoint.tokenID)
++			}
++			if !slices.Equal(got, tc.want) {
++				t.Fatalf("got token bindings %v, want %v", got, tc.want)
++			}
++			// Outgoing projection must not change the parsed endpoint's original binding.
++			if local := tc.attrs["token_id"]; local == nil && rd.endpoints[0].tokenID != 0 {
++				t.Fatal("overwrote original endpoint token")
++			}
++		})
++	}
++}

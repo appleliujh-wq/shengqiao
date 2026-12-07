@@ -218,6 +218,12 @@ func transportFailureText(detail string) string {
 			message += "中继上的音视频数据通道未能打开。"
 		}
 		if strings.HasPrefix(detail, "relay connect: after 2 attempts:") {
+			if strings.HasPrefix(detail, "relay connect: after 2 attempts: alternate=true: web-port-fallback:") {
+				return message + "第二次已改用同一中继的通话端口（UDP 3480）。"
+			}
+			if strings.HasPrefix(detail, "relay connect: after 2 attempts: alternate=false: already-web-port:") {
+				return message + "两次均使用同一中继的通话端口（UDP 3480）。"
+			}
 			if strings.HasPrefix(detail, "relay connect: after 2 attempts: alternate=true:") {
 				return message + "第二次已改用备用地址。"
 			}

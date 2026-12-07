@@ -1,0 +1,169 @@
+--- a/engine_media.go
++++ b/engine_media.go
+@@ -117,4 +117,8 @@
+ }
+ 
++// Native relay transport for the Web calling profile can also listen on this
++// service port on the same host as the advertised relay.
++const webMediaPort = 3480
++
+ func outgoingMediaCandidates(rd *relayData) []mediaRelayCandidate {
+ 	var candidates []mediaRelayCandidate
+@@ -139,5 +143,5 @@
+ 			score = 2
+ 		}
+-		if c.address.port != 3480 {
++		if c.address.port != webMediaPort {
+ 			score++
+ 		}
+@@ -180,4 +184,5 @@
+ ) (*relay.RelayMediaChannel, mediaRelayCandidate, error) {
+ 	selected := candidates[0]
++	useWebPort := false
+ 	for attempt := 1; ; attempt++ {
+ 		if err := ctx.Err(); err != nil {
+@@ -185,5 +190,11 @@
+ 		}
+ 		attemptCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+-		ch, err := dial(attemptCtx, selected)
++		// Keep the advertised address and token for the STUN allocation.
++		// Only the network socket changes when using the Web media port.
++		socket := selected
++		if useWebPort {
++			socket.address.port = webMediaPort
++		}
++		ch, err := dial(attemptCtx, socket)
+ 		timedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+ 		cancel()
+@@ -199,4 +210,10 @@
+ 		}
+ 		if attempt == 2 {
++			if useWebPort {
++				return nil, mediaRelayCandidate{}, fmt.Errorf("relay connect: after 2 attempts: alternate=true: web-port-fallback: %w", err)
++			}
++			if selected == candidates[0] && selected.address.port == webMediaPort {
++				return nil, mediaRelayCandidate{}, fmt.Errorf("relay connect: after 2 attempts: alternate=false: already-web-port: %w", err)
++			}
+ 			return nil, mediaRelayCandidate{}, fmt.Errorf("relay connect: after 2 attempts: alternate=%t: %w", selected != candidates[0], err)
+ 		}
+@@ -205,6 +222,7 @@
+ 		}
+ 		next := retryMediaCandidate(selected, candidates)
++		useWebPort = next == selected && selected.address.port != webMediaPort && relay.IsUnansweredDTLS(err)
+ 		var networkError net.Error
+-		if next == selected && !timedOut && !errors.Is(err, context.DeadlineExceeded) &&
++		if next == selected && !useWebPort && !timedOut && !errors.Is(err, context.DeadlineExceeded) &&
+ 			!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.As(err, &networkError) {
+ 			return nil, mediaRelayCandidate{}, fmt.Errorf("relay connect: %w", err)
+--- a/relay/handshake_traffic.go
++++ b/relay/handshake_traffic.go
+@@ -56,4 +56,11 @@
+ func (e *handshakeFailure) Unwrap() error { return e.cause }
+ 
++// IsUnansweredDTLS reports a setup failure after a successful datagram write
++// with no reply from the selected relay socket.
++func IsUnansweredDTLS(err error) bool {
++	var failure *handshakeFailure
++	return errors.As(err, &failure) && failure.code == "dtls-no-reply"
++}
++
+ func (s *handshakeTraffic) failure(err, contextErr error) error {
+ 	code := "dtls-no-write"
+--- a/relay/handshake_traffic_test.go
++++ b/relay/handshake_traffic_test.go
+@@ -61,4 +61,7 @@
+ 					t.Fatalf("unexpected failure: %v", err)
+ 				}
++				if IsUnansweredDTLS(err) == test.replyFromPeer {
++					t.Fatal("unanswered handshake classification does not match observed socket")
++				}
+ 			case <-time.After(3 * time.Second):
+ 				t.Fatal("DTLS setup did not return")
+@@ -69,4 +72,7 @@
+ 
+ func TestShengqiaoHandshakeFailurePrivacy(t *testing.T) {
++	if IsUnansweredDTLS(errors.New("dtls-no-reply")) || IsUnansweredDTLS(context.DeadlineExceeded) {
++		t.Fatal("unrelated error interpreted as a silent DTLS handshake")
++	}
+ 	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321}
+ 	op := &net.OpError{Op: "write", Net: "udp", Addr: peer, Err: net.ErrClosed}
+--- /dev/null
++++ b/shengqiao_web_port_test.go
+@@ -0,0 +1,77 @@
++package meowcaller
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/purpshell/meowcaller/relay"
++)
++
++func TestShengqiaoSingleRelayWebPort(t *testing.T) {
++	// Obtain the real typed timeout. No live relay or public address is dialed.
++	silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer silent.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
++	defer cancel()
++	_, noReply := relay.ConnectRelayMediaContext(ctx, silent.LocalAddr().(*net.UDPAddr))
++	if !relay.IsUnansweredDTLS(noReply) {
++		t.Fatalf("local relay did not yield an unanswered handshake: %v", noReply)
++	}
++	newCandidate := func(id uint32, port uint16) mediaRelayCandidate {
++		ep := &relayEndpoint{relayID: id, authTokenID: id, tokenID: id}
++		return mediaRelayCandidate{ep, relayAddress{ipv4: "192.0.2.5", port: port}}
++	}
++	first := newCandidate(1, 3478)
++	spare := newCandidate(2, 3481)
++	web := newCandidate(3, webMediaPort)
++	for _, tc := range []struct {
++		name           string
++		candidates     []mediaRelayCandidate
++		firstError     error
++		retry, succeed bool
++		ports          []uint16
++		logical        mediaRelayCandidate
++		errorMarker    string
++	}{
++		{"single eligible endpoint", []mediaRelayCandidate{first}, noReply, true, true, []uint16{3478, webMediaPort}, first, ""},
++		{"web port also silent", []mediaRelayCandidate{first}, noReply, true, false, []uint16{3478, webMediaPort}, mediaRelayCandidate{}, "alternate=true: web-port-fallback:"},
++		{"already using web port", []mediaRelayCandidate{web}, noReply, true, false, []uint16{webMediaPort, webMediaPort}, mediaRelayCandidate{}, "alternate=false: already-web-port:"},
++		{"distinct advertised relay wins", []mediaRelayCandidate{first, spare}, noReply, true, true, []uint16{3478, 3481}, spare, ""},
++		{"plain timeout keeps original port", []mediaRelayCandidate{first}, context.DeadlineExceeded, true, true, []uint16{3478, 3478}, first, ""},
++		{"same text without typed error", []mediaRelayCandidate{first}, errors.New("dtls-no-reply"), true, false, []uint16{3478}, mediaRelayCandidate{}, "relay connect:"},
++		{"non-outgoing retry disabled", []mediaRelayCandidate{first}, noReply, false, false, []uint16{3478}, mediaRelayCandidate{}, "relay connect:"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var tried []uint16
++			ch, logical, err := connectElectedRelay(context.Background(), tc.candidates, tc.retry,
++				func(_ context.Context, attempt mediaRelayCandidate) (*relay.RelayMediaChannel, error) {
++					if attempt.address.ipv4 != tc.candidates[0].address.ipv4 {
++						t.Fatal("unexpected relay host")
++					}
++					tried = append(tried, attempt.address.port)
++					if len(tried) == 1 {
++						return nil, fmt.Errorf("stage: %w", tc.firstError)
++					}
++					if tc.succeed {
++						return new(relay.RelayMediaChannel), nil
++					}
++					return nil, noReply
++				})
++			if !slices.Equal(tried, tc.ports) || logical != tc.logical || tc.succeed != (ch != nil && err == nil) {
++				t.Fatalf("calls %v logical %v err %v", tried, logical, err)
++			}
++			if !tc.succeed && (err == nil || !strings.Contains(err.Error(), tc.errorMarker)) {
++				t.Fatalf("missing retry path: %v", err)
++			}
++		})
++	}
++}
