@@ -1,7 +1,89 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>声桥</title><style>
-*{box-sizing:border-box}body{font:16px -apple-system,sans-serif;background:#f6f5ef;color:#193932;margin:0;padding:20px}main{max-width:600px;margin:auto}h1{margin:8px 0}h2{font-size:18px}section{background:white;padding:16px;margin:14px 0;border-radius:14px}label{display:block;margin:12px 0}input,button{font:inherit;padding:12px;border-radius:8px}input{width:100%;margin-top:5px;border:1px solid #aaa}button{border:0;background:#184e42;color:white;margin:4px 3px 4px 0}button:disabled{opacity:.45}video,canvas{width:48%;vertical-align:top;background:#152d29;border-radius:8px}small{line-height:1.5;display:block}output{display:block;color:#216046;padding-top:8px}#status{font-weight:600}
-</style></head><body><main><h1>声桥</h1><div>WhatsApp 视频测试 · 普通话 ⇄ 西班牙语</div>
-<section><h2>关联测试号</h2><label>自己的 WhatsApp 测试号码（含国家区号）<input id="own" type="tel" placeholder="+86 …"></label><button id="pair">关联或重新连接</button><output id="code"></output><small>首次关联时，在测试号的 WhatsApp「已关联设备」中选择使用手机号关联，输入显示的配对码。允许通知时也可点 WhatsApp 的关联通知。</small></section>
-<section><h2>视频通话</h2><label>火山同传 API Key<input id="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></label><label>接听测试的 WhatsApp 号码<input id="peer" type="tel" placeholder="+51 …"></label><small>请接入耳机。双方语音将发送给火山引擎翻译。通话时保持声桥在前台。</small><button id="dial" disabled>发起视频测试</button><button id="end" disabled>挂断</button><p role="status" id="status">正在连接本机服务…</p><video id="local" autoplay muted playsinline></video> <canvas id="remote" aria-label="对方画面"></canvas></section>
-<section><h2>通话译文</h2><small>客户听到的西语</small><p id="out">等待发言</p><small>耳机里的中文</small><p id="in">等待对方发言</p></section></main><script src="/app.js"></script></body></html>
-
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>声桥</title>
+<style>
+:root { color-scheme: light; --ink:#183832; --teal:#135c51; --soft:#e4efe8; --line:#d4ddd4; --muted:#52665e; --base:#f7f7ef }
+* { box-sizing:border-box }
+[hidden] { display:none !important }
+body { margin:0; background:var(--base); color:var(--ink); font:16px/1.5 -apple-system,BlinkMacSystemFont,sans-serif; -webkit-text-size-adjust:100% }
+main { max-width:640px; margin:auto; padding:12px 20px max(28px,env(safe-area-inset-bottom)); }
+header,.row,.line,.actions { display:flex; align-items:center; gap:10px; }
+header,.line { justify-content:space-between }
+header { min-height:52px; margin-bottom:18px; border-bottom:1px solid var(--line); padding-bottom:10px }
+.brand { display:flex; align-items:center; gap:8px; font-size:18px; font-weight:750; letter-spacing:.04em }
+.mark { height:21px; display:flex; align-items:center; gap:3px }
+.mark i { width:4px; height:10px; border-radius:3px; background:var(--teal) }
+.mark i:nth-child(2) { height:21px }.mark i:nth-child(3) { height:15px }
+h1,h2,p { margin:0 }
+h1 { font-size:32px; line-height:1.2; margin:12px 0 8px; letter-spacing:-.04em; overflow-wrap:anywhere }
+h2 { font-size:18px; line-height:1.35 }
+.small,.detail { color:var(--muted); font-size:14px }
+.lang { font-size:14px; color:var(--muted); margin-bottom:17px }
+button,input { font:inherit }
+button { color:var(--teal); background:transparent; padding:8px 10px; min-height:44px; border:0; border-radius:11px; font-weight:620; touch-action:manipulation }
+button:disabled { opacity:.42 }
+button:focus-visible,input:focus-visible { outline:3px solid #197a6b; outline-offset:2px }
+.primary,.secondary,.danger { padding:12px 16px; min-height:48px }
+.primary { background:var(--teal); color:white }.secondary { background:var(--soft); color:var(--ink) }.danger { background:#a3322c; color:white }
+.actions { margin-top:16px; flex-wrap:wrap }.actions button { flex:1 }
+.panel { background:#fff; border:1px solid var(--line); border-radius:16px; padding:16px; margin:16px 0 }
+.panel h2 { margin-bottom:6px }
+.linkpanel { background:#dcebe2; border-color:transparent }
+.linkpanel .actions { margin-top:10px }
+input { width:100%; min-height:46px; color:var(--ink); background:white; border:1px solid #a8bab0; border-radius:10px; padding:10px 12px; font-size:16px }
+input:disabled { opacity:.65 }
+label { display:block; margin:12px 0 5px; font-size:15px; font-weight:600 }
+.search { margin:9px 0 12px }.search input { background:white }
+.notice { font-size:14px; color:var(--teal); overflow-wrap:anywhere; margin:8px 0 }
+.notice:empty { display:none }.problem { color:#9a342d }
+.filters { margin:4px 0 8px; gap:4px }.filters button { padding:6px 14px; font-size:14px; min-height:38px }
+.filters [aria-pressed="true"] { background:var(--ink); color:white }
+.person { width:100%; text-align:left; border-radius:0; border-bottom:1px solid var(--line); display:flex; gap:12px; align-items:center; padding:12px 2px; color:var(--ink); }
+.avatar { width:43px; height:43px; background:#dcece7; color:var(--teal); font-weight:700; border-radius:13px; flex:none; display:grid; place-items:center }
+.avatar.b { background:#e8e3ef;color:#615678 }.avatar.c { background:#f1e8d6; color:#745c36 }
+.person .copy { flex:1; min-width:0 }.person strong,.person small { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }.person small { font-weight:400;color:var(--muted) }
+.person .arrow { color:#688076;font-size:22px }.empty { text-align:center; color:var(--muted); padding:25px 12px; font-size:15px }
+details summary { color:var(--teal); font-weight:600; cursor:pointer; min-height:44px; align-content:center }
+.entry { margin-top:10px; border-top:1px solid var(--line); padding-top:4px }
+.callhead { padding:8px 0 0 }.callhead .avatar { width:54px; height:54px; font-size:23px }
+#code { display:block; color:var(--ink); font-weight:700; font-variant-numeric:tabular-nums; letter-spacing:.12em; overflow-wrap:anywhere }
+#code:not(:empty) { background:var(--soft); padding:10px 12px; border-radius:8px; margin:10px 0 }
+#stage { position:relative; aspect-ratio:4/3; overflow:hidden; background:#102622; border-radius:12px; margin:12px 0 }
+#remote { width:100%; height:100%; object-fit:contain } #local { position:absolute;right:8px;bottom:8px;width:28%;max-height:40%;border-radius:8px;object-fit:contain; background:#142c24 }
+.captions .small { display:block; margin-top:14px }.caption { overflow-wrap:anywhere; margin-top:3px }
+</style>
+</head>
+<body><main>
+<header><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>声桥</div><button id="accountLink">关联账号</button></header>
+<section id="home">
+  <h1>通话联系人</h1><p class="lang">WhatsApp · 普通话 ⇄ 西班牙语</p>
+  <div id="linkPanel" class="panel linkpanel"><h2>连接你的 WhatsApp</h2><p class="small">关联测试号后，即可从同步到声桥的联系人中选择通话对象。</p><div class="actions"><button id="openPair" class="primary">关联测试号</button></div></div>
+  <div class="line"><div class="row filters"><button id="all" aria-pressed="true">全部</button><button id="recent" aria-pressed="false">最近</button></div><button id="reload" disabled>刷新</button></div>
+  <div class="search"><input id="search" type="search" aria-label="搜索联系人" placeholder="搜索姓名或号码" autocomplete="off"></div>
+  <p id="contactNote" role="status" class="notice"></p><div id="list"></div><p id="empty" class="empty"></p>
+  <details class="entry" id="manual"><summary>用号码拨打</summary><label for="peer">对方的 WhatsApp 号码（含国家区号）</label><input id="peer" type="tel" placeholder="+51 …"><div class="actions"><button id="chooseNumber" class="secondary">选择此号码</button></div><p id="manualError" class="notice problem" role="status"></p></details>
+</section>
+<section id="settings" hidden>
+  <button id="settingsBack">‹ 返回联系人</button><h1>关联账号</h1>
+  <div class="panel"><h2>WhatsApp 测试号</h2><label for="own">自己的号码（含国家区号）</label><input id="own" type="tel" placeholder="+86 …" autocomplete="tel">
+    <div class="actions"><button id="pair" class="primary" disabled>关联或重新连接</button></div>
+    <output id="code"></output><p id="pairStatus" class="notice" role="status"></p>
+    <p class="small">首次关联请在官方 WhatsApp 确认本次请求，并输入声桥给出的配对码。已关联的设备可以直接重新连接。</p>
+  </div>
+</section>
+<section id="call" hidden>
+  <button id="callBack">‹ 返回联系人</button>
+  <div class="callhead"><span id="callAvatar" class="avatar" aria-hidden="true"></span><h1 id="callName"></h1><p id="callNumber" class="detail"></p></div>
+  <div class="panel"><h2 id="callTitle">选择通话方式</h2><p class="lang">普通话 ⇄ 西班牙语</p>
+    <details id="keyPanel" open><summary>翻译服务</summary><label for="key">火山同传 API Key</label><input id="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></details>
+    <p class="small">请戴耳机并保持声桥在前台。双方语音会发送给火山引擎翻译。</p>
+    <div class="actions" id="dialActions"><button id="audio" class="primary">语音通话</button><button id="video" class="secondary">视频通话</button></div>
+    <div id="stage" hidden><canvas id="remote" aria-label="对方画面"></canvas><video id="local" autoplay muted playsinline aria-label="本机画面"></video></div>
+    <p id="status" class="notice" role="status"></p><div class="actions" id="hangup" hidden><button id="end" class="danger">挂断</button></div>
+  </div>
+  <div id="captions" class="panel captions" hidden><h2>通话译文</h2><span class="small">客户听到的西语</span><p id="out" class="caption"></p><span class="small">耳机里的中文</span><p id="in" class="caption"></p></div>
+</section>
+</main><script src="/app.js"></script></body></html>

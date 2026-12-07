@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"encoding/binary"
 	"encoding/json"
@@ -28,10 +29,12 @@ var assets embed.FS
 var number = regexp.MustCompile(`^[1-9][0-9]{6,14}$`)
 
 type hub struct {
-	mu     sync.Mutex
-	wa     *wa.Client
-	phone  *mc.Client
-	active bool
+	mu        sync.Mutex
+	pairMu    sync.Mutex
+	wa        *wa.Client
+	phone     *mc.Client
+	active    bool
+	directory *directory
 }
 type event struct {
 	Kind string `json:"kind"`
@@ -40,18 +43,30 @@ type event struct {
 
 func serve(dir string) (string, error) {
 	dbURL := url.URL{Scheme: "file", Path: filepath.Join(dir, "linked-device.sqlite"), RawQuery: "_foreign_keys=on&_busy_timeout=5000"}
-	db, e := sqlstore.New(context.Background(), "sqlite3", dbURL.String(), nil)
+	conn, e := sql.Open("sqlite3", dbURL.String())
 	if e != nil {
+		return "", e
+	}
+	db := sqlstore.NewWithDB(conn, "sqlite3", nil)
+	if e = db.Upgrade(context.Background()); e != nil {
+		conn.Close()
 		return "", e
 	}
 	dev, e := db.GetFirstDevice(context.Background())
 	if e != nil {
+		conn.Close()
 		return "", e
 	}
 	w := wa.NewClient(dev, nil)
-	h := &hub{wa: w, phone: mc.NewClient(w)}
+	book, e := newDirectory(conn, w)
+	if e != nil {
+		conn.Close()
+		return "", e
+	}
+	h := &hub{wa: w, phone: mc.NewClient(w), directory: book}
 	l, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
+		conn.Close()
 		return "", e
 	}
 	origin := "http://" + l.Addr().String()
@@ -113,39 +128,19 @@ func (h *hub) pair(ctx context.Context, num string, notify func(string, string))
 		if !number.MatchString(num) {
 			return errors.New("输入带国家区号的测试号，只填数字")
 		}
-		qr, e := h.wa.GetQRChannel(ctx)
-		if e != nil {
-			return e
-		}
-		if e = h.wa.Connect(); e != nil {
-			return errors.New("无法连接 WhatsApp")
-		}
-		issued := false
-		for ev := range qr {
-			if ev.Event == "code" && !issued {
-				code, e := h.wa.PairPhone(ctx, num, true, wa.PairClientChrome, "Chrome (Mac OS)")
-				if e != nil {
-					return errors.New("无法生成关联码")
-				}
-				notify("code", code)
-				issued = true
-			}
-			if ev.Event == "success" {
-				break
-			}
-			if ev.Event == "timeout" || ev.Event == "error" {
-				return errors.New("关联超时或失败，请重试")
-			}
+		if err := requestPhoneLink(ctx, h.wa, num, notify); err != nil {
+			h.wa.Disconnect()
+			return err
 		}
 	} else if e := h.wa.Connect(); e != nil {
-		return errors.New("无法连接已关联设备")
+		return pairingError("重新连接", e)
 	}
 	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()
 	for !h.wa.IsLoggedIn() {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return pairingError("等待关联设备上线", ctx.Err())
 		case <-tick.C:
 		}
 	}
@@ -205,6 +200,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 	}
 	notify := func(kind, msg string) { b, _ := json.Marshal(event{kind, msg}); send(websocket.MessageText, b) }
 	var call *mc.Call
+	var video bool
 	var out, in *speech
 	defer func() {
 		cancel()
@@ -218,10 +214,26 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 			in.conn.CloseNow()
 		}
 	}()
-	var pairing bool
-	var pairMu sync.Mutex
+	startPairing := func(num string) {
+		if !h.pairMu.TryLock() {
+			return
+		}
+		go func() {
+			defer h.pairMu.Unlock()
+			p, stop := context.WithTimeout(ctx, 2*time.Minute)
+			defer stop()
+			if err := h.pair(p, num, notify); err != nil {
+				notify("error", err.Error())
+			} else {
+				notify("linked", "WhatsApp 已连接")
+			}
+		}()
+	}
 	if h.wa.IsConnected() && h.wa.IsLoggedIn() {
 		notify("linked", "测试号已连接")
+	} else if !h.wa.Store.GetJID().IsEmpty() {
+		notify("status", "正在重新连接已关联的 WhatsApp 账号")
+		startPairing("")
 	} else {
 		notify("status", "请连接 WhatsApp 测试号")
 	}
@@ -255,6 +267,11 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 		var msg message
 		select {
 		case msg = <-incoming:
+		case <-h.directory.changed:
+			if h.wa.IsLoggedIn() {
+				notify("contactsChanged", "")
+			}
+			continue
 		case <-ctx.Done():
 			return
 		}
@@ -273,43 +290,49 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 					return
 				}
 			case 2:
-				if call.SendVideoWithDuration(b[1:], time.Second/15) != nil && ctx.Err() != nil {
+				if video && call.SendVideoWithDuration(b[1:], time.Second/15) != nil && ctx.Err() != nil {
 					return
 				}
 			}
 			continue
 		}
-		var q struct{ Cmd, Number, Key string }
+		var q struct{ Cmd, Number, Target, Key, Mode string }
 		if json.Unmarshal(b, &q) != nil {
 			continue
 		}
 		switch q.Cmd {
-		case "pair":
-			pairMu.Lock()
-			if pairing || call != nil {
-				pairMu.Unlock()
+		case "contacts":
+			if !h.wa.IsLoggedIn() {
+				notify("contactsError", "请先关联 WhatsApp 测试号")
 				continue
 			}
-			pairing = true
-			pairMu.Unlock()
-			go func(num string) {
-				p, stop := context.WithTimeout(ctx, 2*time.Minute)
-				defer stop()
-				e := h.pair(p, num, notify)
-				pairMu.Lock()
-				pairing = false
-				pairMu.Unlock()
-				if e != nil {
-					notify("error", e.Error())
-				} else {
-					notify("linked", "测试号已关联")
-				}
-			}(q.Number)
+			contacts, err := h.directory.list(ctx)
+			if err != nil {
+				notify("contactsError", "读取本机已同步的联系人失败，请稍后刷新")
+				continue
+			}
+			payload, err := json.Marshal(struct {
+				Kind     string    `json:"kind"`
+				Contacts []contact `json:"contacts"`
+			}{"contacts", contacts})
+			if err == nil {
+				send(websocket.MessageText, payload)
+			}
+		case "pair":
+			if call == nil {
+				startPairing(q.Number)
+			}
 		case "dial":
-			if call != nil || !number.MatchString(q.Number) || q.Key == "" || !h.wa.IsLoggedIn() {
+			target := dialTarget(q.Target, q.Number)
+			if call != nil || target.IsEmpty() || q.Key == "" || !h.wa.IsLoggedIn() {
 				notify("error", "检查测试号、对方号码及火山 Key")
 				continue
 			}
+			if q.Mode != "" && q.Mode != "video" && q.Mode != "audio" {
+				notify("error", "请选择语音或视频通话")
+				continue
+			}
+			video = q.Mode != "audio"
 			notify("status", "正在建立中西双向翻译")
 			out, e = openSpeech(ctx, q.Key, "zh", "es")
 			if e != nil {
@@ -321,12 +344,11 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 				notify("error", e.Error())
 				return
 			}
-			target := q.Number
 			dialCtx, end := context.WithTimeout(ctx, 25*time.Second)
-			call, e = h.phone.CallWithOptions(dialCtx, target, mc.CallOptions{Video: true})
+			call, e = h.phone.CallWithOptions(dialCtx, target.String(), mc.CallOptions{Video: video})
 			end()
 			if e != nil {
-				notify("error", "WhatsApp 视频拨号失败")
+				notify("error", "WhatsApp 拨号失败，请检查连接及对方账号")
 				return
 			}
 			c := call
@@ -351,11 +373,14 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 					fail()
 				}
 			}))
-			c.ReceiveVideo(mc.VideoSinkFunc(func(b []byte) { send(websocket.MessageBinary, append([]byte{2}, b...)) }))
-			c.OnVideoKeyframeRequest(func() { notify("keyframe", "") })
+			if video {
+				c.ReceiveVideo(mc.VideoSinkFunc(func(b []byte) { send(websocket.MessageBinary, append([]byte{2}, b...)) }))
+				c.OnVideoKeyframeRequest(func() { notify("keyframe", "") })
+			}
 			c.OnReady(func() { notify("live", "WhatsApp 媒体已接通") })
 			c.OnEnd(func(string) { notify("ended", "通话已结束"); cancel() })
-			notify("dialing", "已发起 WhatsApp 视频呼叫，等待对方接听")
+			notify("dialing", "已发起 WhatsApp 呼叫，等待对方接听")
+			h.directory.remember([]chatRow{{jid: target, last: time.Now().Unix()}})
 		default:
 			notify("error", "不支持的操作")
 		}

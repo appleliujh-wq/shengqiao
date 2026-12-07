@@ -2,109 +2,370 @@
 const $ = id => document.getElementById(id);
 const ticket = location.hash.slice(1);
 history.replaceState(null, '', '/');
-let ws, linked = false, media, ctx, capture, mic, muted, encoder, decoder, timer;
-let active = false, sending = false, keyframe = true, nextPlay = 0, tick = 0;
-const status = s => $('status').textContent = s;
-const digits = value => value.trim().replace(/^\+/, '').replace(/[\s()-]/g, '');
-function refresh() {
-  $('dial').disabled = !linked || active;
-  $('pair').disabled = active || ws?.readyState !== 1;
-  $('end').disabled = !active;
+
+let socket, linked = false, pairing = false;
+let page = 'home', people = [], recentOnly = false, visibleCount = 50;
+let selected = null, call = null, contactTimer, loading = false;
+let awaitingEnd = false;
+const digits = text => text.trim().replace(/^\+/, '').replace(/[\s()-]/g, '');
+const validPhone = text => /^[1-9]\d{6,14}$/.test(text);
+const textAt = (id, text) => { $(id).textContent = text; };
+
+function showPage(next) {
+  page = next;
+  for (const section of ['home','settings','call']) $(section).hidden = section !== next;
+  updateControls();
+  window.scrollTo(0,0);
+}
+function updateControls() {
+  $('accountLink').hidden = page !== 'home';
+  textAt('accountLink', linked ? '账号设置' : '关联账号');
+  $('linkPanel').hidden = linked;
+  $('pair').disabled = pairing || !!call || socket?.readyState !== 1;
+  $('reload').disabled = !linked || loading;
+  $('chooseNumber').disabled = !linked;
+  $('audio').disabled = $('video').disabled = !linked || !!call || awaitingEnd;
+  $('key').disabled = !!call;
+  $('callBack').disabled = !!call;
+  $('dialActions').hidden = !!call;
+  $('hangup').hidden = !call;
+  $('stage').hidden = call?.mode !== 'video';
+}
+function send(command) {
+  if (socket?.readyState !== 1) return false;
+  socket.send(JSON.stringify(command));
+  return true;
+}
+function recentDate(seconds) {
+  if (!seconds) return '';
+  return new Intl.DateTimeFormat('zh-CN',{month:'short',day:'numeric'}).format(new Date(seconds*1000));
+}
+function initials(person) {
+  const name = (person.name || '').trim();
+  return name && !/^\+?[\d\s()-]+$/.test(name) ? Array.from(name)[0] : '#';
+}
+function displayName(person) {
+  return person.name || (person.number ? '+' + person.number : 'WhatsApp 联系人');
+}
+function renderContacts() {
+  const query = $('search').value.trim().toLocaleLowerCase();
+  const lookup = digits(query);
+  const filtered = people.filter(p => {
+    const matches = !query || displayName(p).toLocaleLowerCase().includes(query) ||
+      (lookup && p.number?.includes(lookup));
+    return matches && (!recentOnly || Number(p.lastActive)>0);
+  });
+  $('all').setAttribute('aria-pressed', String(!recentOnly));
+  $('recent').setAttribute('aria-pressed', String(recentOnly));
+  const list = $('list');
+  list.replaceChildren();
+  for (const [index, person] of filtered.slice(0,visibleCount).entries()) {
+    const item = document.createElement('button');
+    item.className = 'person';
+    const avatar = document.createElement('span');
+    avatar.className = 'avatar ' + ['','b','c'][index%3];
+    avatar.setAttribute('aria-hidden','true');
+    avatar.textContent = initials(person);
+    const copy = document.createElement('span');
+    copy.className = 'copy';
+    const name = document.createElement('strong');
+    name.textContent = displayName(person);
+    copy.append(name);
+    if (person.number && name.textContent !== '+' + person.number) {
+      const number = document.createElement('small');
+      number.textContent = '+' + person.number;
+      copy.append(number);
+    }
+    item.append(avatar,copy);
+    if (recentOnly) {
+      const date = document.createElement('small');
+      date.textContent = recentDate(person.lastActive);
+      item.append(date);
+    }
+    const arrow = document.createElement('span');
+    arrow.className = 'arrow';
+    arrow.setAttribute('aria-hidden','true');
+    arrow.textContent = '›';
+    item.append(arrow);
+    item.onclick = () => choose(person);
+    list.append(item);
+  }
+  if (filtered.length > visibleCount) {
+    const more = document.createElement('button');
+    more.textContent = '显示更多';
+    more.onclick = () => { visibleCount += 50; renderContacts(); };
+    list.append(more);
+  }
+  let empty = '';
+  if (linked && !filtered.length && !loading) {
+    if (query) empty = '没有匹配的联系人。';
+    else if (recentOnly) empty = '暂无已同步的最近会话，可在“全部”中选择联系人。';
+    else empty = '暂未同步到联系人。稍后刷新，或用号码拨打。';
+  }
+  textAt('empty',empty);
+  $('empty').hidden = !empty;
+}
+function requestContacts() {
+  if (!linked || call || !send({cmd:'contacts'})) return;
+  loading = true;
+  textAt('contactNote','正在读取已同步的联系人…');
+  updateControls();
+  renderContacts();
+}
+function choose(person) {
+  if (!linked || call) return;
+  selected = person;
+  textAt('callName',displayName(person));
+  textAt('callNumber',person.number && selected.name !== '+'+person.number ? '+'+person.number : '');
+  textAt('callAvatar',initials(person));
+  textAt('status','');
+  textAt('callTitle','选择通话方式');
+  $('keyPanel').open = !$('key').value.trim();
+  $('captions').hidden = true;
+  showPage('call');
+}
+function setPairStatus(message, failed=false) {
+  textAt('pairStatus',message);
+  $('pairStatus').classList.toggle('problem',failed);
+}
+function refreshLater() {
+  clearTimeout(contactTimer);
+  contactTimer=setTimeout(requestContacts,350);
+}
+function receiveEvent(data) {
+  const {kind,text} = data;
+  switch(kind) {
+    case 'code':
+      textAt('code','配对码 ' + text);
+      setPairStatus('请在官方 WhatsApp 中确认本次关联。');
+      break;
+    case 'linked':
+      linked = true; pairing = false;
+      textAt('code',''); setPairStatus(text);
+      if(page==='settings') showPage('home');
+      requestContacts();
+      break;
+    case 'contacts':
+      people = Array.isArray(data.contacts) ? data.contacts : [];
+      loading = false; textAt('contactNote',''); renderContacts(); break;
+    case 'contactsChanged': refreshLater(); break;
+    case 'contactsError':
+      loading = false; textAt('contactNote',text || '联系人读取失败，请刷新。'); renderContacts(); break;
+    case 'dialing': case 'live':
+      if(call){ call.sending=true; textAt('status',text); } break;
+    case 'keyframe':
+      if(call) call.keyframe=true; break;
+    case 'in': case 'out':
+      if(call) textAt(kind,text); break;
+    case 'ended':
+      textAt('code','');
+      if(page==='call') textAt('status',text);
+      stopMedia(); break;
+    case 'error':
+      textAt('code','');
+      if(pairing || page==='settings') { pairing=false; setPairStatus(text,true); }
+      else if(page==='call'){ textAt('status',text); stopMedia(); }
+      else textAt('contactNote',text);
+      break;
+    case 'status':
+      if (page==='call' && call) textAt('status',text);
+      else if(!pairing && !linked && !$('pairStatus').classList.contains('problem')) setPairStatus(text);
+      break;
+  }
+  updateControls();
 }
 function connect() {
-  ws = new WebSocket('ws://' + location.host + '/bridge?ticket=' + encodeURIComponent(ticket));
-  ws.binaryType = 'arraybuffer';
-  ws.onopen = () => refresh();
-  ws.onclose = () => { stopMedia(); linked = false; refresh(); setTimeout(connect, 1000); };
-  ws.onmessage = message => {
-    if (typeof message.data !== 'string') {
-      const bytes = new Uint8Array(message.data);
-      if (bytes[0] === 1) play(bytes.slice(1));
-      if (bytes[0] === 2) showFrame(bytes.subarray(1));
-      return;
-    }
-    const {kind,text} = JSON.parse(message.data);
-    if(kind === 'code') { $('code').textContent = '配对码 ' + text; status('请在测试号中确认关联'); }
-    else if(kind === 'linked') { linked = true; $('code').textContent = ''; status(text); }
-    else if(kind === 'keyframe') keyframe = true;
-    else if(kind === 'in' || kind === 'out') $(kind).textContent = text;
-    else if(kind === 'error' || kind === 'ended') { status(text); stopMedia(); }
-    else if(kind !== 'status' || !claimStatus) status(text);
-    if(kind === 'dialing' || kind === 'live') sending = true;
-    if(kind === 'error' || kind === 'ended') claimStatus = true;
-    refresh();
+  socket = new WebSocket('ws://' + location.host + '/bridge?ticket=' + encodeURIComponent(ticket));
+  socket.binaryType='arraybuffer';
+  socket.onopen=updateControls;
+  socket.onclose=() => {
+    if(call && !awaitingEnd) textAt('status','连接已断开，请重新连接后拨打。');
+    if(pairing) setPairStatus('连接已断开，请重新关联。',true);
+    stopMedia();
+    linked=pairing=loading=awaitingEnd=false;
+    clearTimeout(contactTimer);
+    people=[]; textAt('code',''); textAt('contactNote','');
+    renderContacts(); updateControls();
+    setTimeout(connect,1000);
+  };
+  socket.onmessage=event=>{
+    if (typeof event.data==='string') { receiveEvent(JSON.parse(event.data)); return; }
+    if (!call) return;
+    const bytes = new Uint8Array(event.data);
+    if (bytes[0]===1) play(call,bytes.slice(1));
+    if (bytes[0]===2 && call.mode==='video') showFrame(call,bytes.subarray(1));
   };
 }
-let claimStatus = false;
-function send(cmd) { if(ws.readyState === 1) ws.send(JSON.stringify(cmd)); }
-function packet(type, bytes) {
-  if (!sending || ws.readyState !== 1 || ws.bufferedAmount > 500000) return;
-  const buf = new Uint8Array(bytes.byteLength + 1);
-  buf[0] = type; buf.set(bytes,1); ws.send(buf);
+function packet(current,type,bytes) {
+  if(call!==current || !current.sending || socket.readyState!==1 || socket.bufferedAmount>500000) return;
+  const buf = new Uint8Array(bytes.byteLength+1);
+  buf[0]=type; buf.set(bytes,1); socket.send(buf);
 }
 function stopMedia() {
-  active = sending = false;
-  clearInterval(timer); timer = null;
-  if(capture) { capture.onaudioprocess = null; capture.disconnect(); capture = null; }
-  mic?.disconnect(); muted?.disconnect(); mic = muted = null;
-  media?.getTracks().forEach(t => t.stop()); media = null;
-  $('local').srcObject = null;
-  if(encoder && encoder.state !== 'closed') encoder.close();
-  if(decoder && decoder.state !== 'closed') decoder.close();
-  encoder = decoder = null;
-  if(ctx) ctx.close().catch(()=>{}); ctx = null; nextPlay = 0; refresh();
-}
-function mediaError(message) { status(message); claimStatus = true; send({cmd:'end'}); stopMedia(); }
-function play(bytes) {
-  if(!ctx || bytes.length < 2) return;
-  const samples = new Int16Array(bytes.buffer,0,bytes.length >> 1);
-  const buffer = ctx.createBuffer(1,samples.length,16000);
-  const f = buffer.getChannelData(0); for(let i=0;i<f.length;i++) f[i]=samples[i]/32768;
-  const node=ctx.createBufferSource(); node.buffer=buffer; node.connect(ctx.destination);
-  nextPlay=Math.max(nextPlay,ctx.currentTime+.015); node.start(nextPlay); nextPlay+=buffer.duration;
-}
-function showFrame(data) {
-  if(!active) return;
-  let idr = false;
-  for(let i=2;i<data.length-1;i++) if(data[i]===1 && data[i-1]===0 && data[i-2]===0 && (data[i+1]&31)===5) { idr=true; break; }
-  if(!decoder || decoder.state==='closed') {
-    if(!idr) return;
-    decoder=new VideoDecoder({output:frame=>{const c=$('remote');c.width=frame.displayWidth;c.height=frame.displayHeight;c.getContext('2d').drawImage(frame,0,0);frame.close();},error:()=>{decoder=null;}});
-    decoder.configure({codec:'avc1.42E01F'});
+  const current=call;
+  if (!current) return;
+  call=null;
+  clearInterval(current.timer);
+  if(current.capture){ current.capture.onaudioprocess=null; current.capture.disconnect(); }
+  current.mic?.disconnect(); current.muted?.disconnect();
+  current.stream?.getTracks().forEach(track=>track.stop());
+  if(current.mode==='video'){
+    $('local').srcObject=null;
+    for(const codec of [current.encoder,current.decoder]) if(codec && codec.state!=='closed') codec.close();
+    $('remote').getContext('2d').clearRect(0,0,$('remote').width,$('remote').height);
   }
-  try { decoder.decode(new EncodedVideoChunk({type:idr?'key':'delta',timestamp:Math.round(performance.now()*1000),data})); } catch { if(decoder?.state!=='closed') decoder?.close(); decoder=null; }
+  if(current.ctx) current.ctx.close().catch(()=>{});
+  updateControls();
 }
-async function prepare() {
-  if(!window.VideoEncoder || !window.VideoDecoder || !navigator.mediaDevices) throw Error('此系统 WebKit 缺少视频编解码或摄像头支持');
-  ctx=new AudioContext(); await ctx.resume();
-  media=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true},video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480},frameRate:{ideal:15}}});
-  if(!active) throw Error('测试已取消');
-  const local=$('local'); local.srcObject=media;await local.play();
+function hangup(message) {
+  if(!call) return;
+  if (call.dialSent) { awaitingEnd=true; send({cmd:'end'}); }
+  stopMedia(); textAt('status',message);
+}
+function play(current,bytes) {
+  if(!current.ctx || bytes.length<2) return;
+  const samples=new Int16Array(bytes.buffer,bytes.byteOffset,bytes.length>>1);
+  const buffer=current.ctx.createBuffer(1,samples.length,16000);
+  const output=buffer.getChannelData(0);
+  for(let i=0;i<output.length;i++) output[i]=samples[i]/32768;
+  const node=current.ctx.createBufferSource();
+  node.buffer=buffer; node.connect(current.ctx.destination);
+  current.nextPlay=Math.max(current.nextPlay,current.ctx.currentTime+.015);
+  node.start(current.nextPlay); current.nextPlay+=buffer.duration;
+}
+function showFrame(current,data) {
+  let key=false;
+  for(let i=2;i<data.length-1;i++){
+    if(data[i]===1 && data[i-1]===0 && data[i-2]===0 && (data[i+1]&31)===5){key=true;break;}
+  }
+  if(!current.decoder || current.decoder.state==='closed'){
+    if(!key) return;
+    current.decoder=new VideoDecoder({
+      output:frame=>{
+        try {
+          if(call!==current) return;
+          const canvas=$('remote');
+          canvas.width=frame.displayWidth; canvas.height=frame.displayHeight;
+          canvas.getContext('2d').drawImage(frame,0,0);
+        } finally {frame.close();}
+      },
+      error:()=>{current.decoder=null;}
+    });
+    current.decoder.configure({codec:'avc1.42E01F'});
+  }
+  try { current.decoder.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:Math.round(performance.now()*1000),data})); }
+  catch { if(current.decoder && current.decoder.state!=='closed') current.decoder.close(); current.decoder=null; }
+}
+async function startVideo(current) {
+  const local=$('local'); local.srcObject=current.stream; await local.play();
+  if(call!==current) return;
   const canvas=document.createElement('canvas');
-  const wide=local.videoWidth>=local.videoHeight;
-  canvas.width=wide?640:480;canvas.height=wide?480:640;
+  const landscape=local.videoWidth>=local.videoHeight;
+  canvas.width=landscape?640:480; canvas.height=landscape?480:640;
   const config={codec:'avc1.42E01F',width:canvas.width,height:canvas.height,framerate:15,bitrate:600000,avc:{format:'annexb'},latencyMode:'realtime'};
   if(!(await VideoEncoder.isConfigSupported(config)).supported) throw Error('此设备不支持所需的 H.264 编码');
-  encoder=new VideoEncoder({output:chunk=>{const b=new Uint8Array(chunk.byteLength);chunk.copyTo(b);packet(2,b);},error:()=>mediaError('视频编码中断，请重拨')});
-  encoder.configure(config); keyframe=true; tick=0;
+  if(call!==current) return;
+  current.encoder=new VideoEncoder({
+    output:chunk=>{
+      const bytes=new Uint8Array(chunk.byteLength); chunk.copyTo(bytes); packet(current,2,bytes);
+    },
+    error:()=>{if(call===current) hangup('视频编码中断，请重新拨打。');}
+  });
+  current.encoder.configure(config);
   const graphics=canvas.getContext('2d');
-  timer=setInterval(()=>{if(!sending||!encoder||encoder.encodeQueueSize>1)return;graphics.drawImage(local,0,0,canvas.width,canvas.height);
-    const frame=new VideoFrame(canvas,{timestamp:Math.round(performance.now()*1000)});try{encoder.encode(frame,{keyFrame:keyframe || tick++ % 15 === 0});keyframe=false;}finally{frame.close();}},1000/15);
-  mic=ctx.createMediaStreamSource(media);capture=ctx.createScriptProcessor(2048,1,1);muted=ctx.createGain();muted.gain.value=0;
-  let phase=0,sum=0,count=0;
-  capture.onaudioprocess=e=>{if(!sending)return;const a=e.inputBuffer.getChannelData(0);const out=[];
-    for(const v of a){sum+=v;count++;phase+=16000;if(phase>=ctx.sampleRate){out.push(Math.round(Math.max(-1,Math.min(.99996,sum/count))*32768));phase-=ctx.sampleRate;sum=count=0;}}
-    packet(1,new Uint8Array(Int16Array.from(out).buffer));};
-  mic.connect(capture);capture.connect(muted);muted.connect(ctx.destination);
+  let frames=0;
+  current.timer=setInterval(()=>{
+    if(!current.sending || current.encoder.encodeQueueSize>1) return;
+    graphics.drawImage(local,0,0,canvas.width,canvas.height);
+    const frame=new VideoFrame(canvas,{timestamp:Math.round(performance.now()*1000)});
+    try {
+      current.encoder.encode(frame,{keyFrame:current.keyframe || frames%15===0});
+      current.keyframe=false; frames++;
+    } finally {frame.close();}
+  },1000/15);
 }
-$('pair').onclick=()=>{claimStatus=false;status('连接中…');send({cmd:'pair',number:digits($('own').value)});};
-$('dial').onclick=async()=>{
-  const number=digits($('peer').value),key=$('key').value.trim();
-  if(!/^[1-9]\d{6,14}$/.test(number)||!key){status('请填写对方号码和火山同传 API Key');return;}
-  if(!confirm('向 +' + number + ' 发起测试视频？请先确认对方同意语音翻译。'))return;
-  active=true;claimStatus=false;refresh();status('正在检查摄像头、麦克风和视频编码');
-  try{await prepare();if(active)send({cmd:'dial',number,key});}catch(e){status('无法开始：'+e.message);stopMedia();}
+async function prepare(current) {
+  const video=current.mode==='video';
+  if(!navigator.mediaDevices?.getUserMedia) throw Error('此设备无法使用麦克风');
+  if(video && (!window.VideoEncoder || !window.VideoDecoder || !window.VideoFrame)) throw Error('此设备缺少视频编解码支持，可尝试语音通话');
+  current.ctx=new AudioContext();
+  await current.ctx.resume();
+  if(call!==current) return;
+  const stream=await navigator.mediaDevices.getUserMedia({
+    audio:{channelCount:1,echoCancellation:true},
+    video:video ? {facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480},frameRate:{ideal:15}} : false
+  });
+  if(call!==current){stream.getTracks().forEach(t=>t.stop());return;}
+  current.stream=stream;
+  if(video) await startVideo(current);
+  if(call!==current) return;
+  const {ctx}=current;
+  current.mic=ctx.createMediaStreamSource(stream);
+  current.capture=ctx.createScriptProcessor(2048,1,1);
+  current.muted=ctx.createGain(); current.muted.gain.value=0;
+  let phase=0,sum=0,count=0;
+  current.capture.onaudioprocess=event=>{
+    if(!current.sending) return;
+    const out=[];
+    for(const value of event.inputBuffer.getChannelData(0)){
+      sum+=value; count++; phase+=16000;
+      if(phase>=ctx.sampleRate){
+        out.push(Math.round(Math.max(-1,Math.min(.99996,sum/count))*32768));
+        phase-=ctx.sampleRate; sum=count=0;
+      }
+    }
+    packet(current,1,new Uint8Array(Int16Array.from(out).buffer));
+  };
+  current.mic.connect(current.capture); current.capture.connect(current.muted); current.muted.connect(ctx.destination);
+}
+async function dial(mode) {
+  if (!selected || !linked || call || awaitingEnd) return;
+  const key=$('key').value.trim();
+  if(!key) {
+    $('keyPanel').open=true; $('key').focus(); textAt('status','先输入火山同传 API Key，再发起通话。'); return;
+  }
+  const current={mode,keyframe:true,nextPlay:0,dialSent:false,sending:false};
+  call=current;
+  textAt('callTitle',mode==='audio'?'语音通话':'视频通话');
+  textAt('status',mode==='audio'?'正在开启麦克风…':'正在开启麦克风和摄像头…');
+  textAt('out','等待发言'); textAt('in','等待对方发言');
+  $('captions').hidden=false; $('keyPanel').open=false; updateControls();
+  try {
+    await prepare(current);
+    if(call!==current) return;
+    const destination=selected.id ? {target:selected.id} : {number:selected.number};
+    current.dialSent=send({cmd:'dial',...destination,key,mode});
+    if(!current.dialSent) throw Error('连接已断开，请重新连接');
+  } catch(error) {
+    if(call!==current) return;
+    textAt('status','无法开始通话：'+error.message); stopMedia();
+  }
+}
+function changeFilter(recent) {
+  recentOnly=recent; visibleCount=50; renderContacts();
+}
+$('openPair').onclick=$('accountLink').onclick=()=>showPage('settings');
+$('settingsBack').onclick=$('callBack').onclick=()=>showPage('home');
+$('recent').onclick=()=>changeFilter(true);
+$('all').onclick=()=>changeFilter(false);
+$('search').oninput=()=>{visibleCount=50;renderContacts();};
+$('reload').onclick=requestContacts;
+$('chooseNumber').onclick=()=>{
+  const number=digits($('peer').value);
+  if(!validPhone(number)){textAt('manualError','请填写含国家区号的完整号码。'); return;}
+  textAt('manualError',''); choose({name:'+'+number,number});
 };
-$('end').onclick=()=>{send({cmd:'end'});stopMedia();};
+$('pair').onclick=()=>{
+  textAt('code','');
+  const number=digits($('own').value);
+  if(number && !validPhone(number)){ setPairStatus('请输入含国家区号的号码。',true); return; }
+  pairing=send({cmd:'pair',number});
+  setPairStatus(pairing?'正在连接 WhatsApp…':'连接暂未就绪，请稍后重试。');
+  updateControls();
+};
+$('audio').onclick=()=>dial('audio');
+$('video').onclick=()=>dial('video');
+$('end').onclick=()=>hangup('已挂断');
+window.addEventListener('pagehide',()=>hangup('已挂断'));
+showPage('home');
 connect();
-
