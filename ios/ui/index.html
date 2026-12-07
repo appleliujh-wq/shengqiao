@@ -60,9 +60,10 @@ details summary { color:var(--teal); font-weight:600; cursor:pointer; min-height
 </head>
 <body><main>
 <header><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>声桥</div><button id="accountLink">关联账号</button></header>
+<div id="connectionBar" class="line" hidden><p id="connectionNote" class="small" role="status"></p><button id="reconnect" hidden>重新连接</button></div>
 <section id="home">
   <h1>通话联系人</h1>
-  <div class="languageRow"><label for="homeLanguage">普通话 ⇄ 客户语言</label><select id="homeLanguage" disabled><option value="">正在读取…</option></select></div>
+  <div class="languageRow"><label for="homeLanguage">普通话 ⇄ 客户语言</label><select id="homeLanguage">{{range .}}<option value="{{.Code}}">{{.Name}}</option>{{end}}</select></div>
   <div id="linkPanel" class="panel linkpanel"><h2>连接你的 WhatsApp</h2><p class="small">关联测试号后，即可从同步到声桥的联系人中选择通话对象。</p><div class="actions"><button id="openPair" class="primary">关联测试号</button></div></div>
   <div class="line"><div class="row filters"><button id="all" aria-pressed="true">全部</button><button id="recent" aria-pressed="false">最近</button></div><button id="reload" disabled>刷新</button></div>
   <div class="search"><input id="search" type="search" aria-label="搜索联系人" placeholder="搜索姓名或号码" autocomplete="off"></div>
@@ -81,7 +82,7 @@ details summary { color:var(--teal); font-weight:600; cursor:pointer; min-height
   <button id="callBack">‹ 返回联系人</button>
   <div class="callhead"><span id="callAvatar" class="avatar" aria-hidden="true"></span><h1 id="callName"></h1><p id="callNumber" class="detail"></p></div>
   <div class="panel"><h2 id="callTitle">选择通话方式</h2>
-    <div class="languageRow"><label for="callLanguage">普通话 ⇄ 客户语言</label><select id="callLanguage" disabled><option value="">正在读取…</option></select></div>
+    <div class="languageRow"><label for="callLanguage">普通话 ⇄ 客户语言</label><select id="callLanguage">{{range .}}<option value="{{.Code}}">{{.Name}}</option>{{end}}</select></div>
     <details id="keyPanel" open><summary>翻译服务</summary><label for="key">火山同传 API Key</label><input id="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></details>
     <p class="small">请戴耳机并保持声桥在前台。双方语音会发送给火山引擎翻译。</p>
     <div class="actions" id="dialActions"><button id="audio" class="primary">语音通话</button><button id="video" class="secondary">视频通话</button></div>

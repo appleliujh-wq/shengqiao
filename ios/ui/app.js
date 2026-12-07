@@ -1,11 +1,12 @@
 'use strict';
 const $ = id => document.getElementById(id);
-const ticket = location.hash.slice(1);
-history.replaceState(null, '', '/');
+const ticket = location.hash.slice(1) || history.state?.bridgeTicket;
+if (location.hash && ticket) history.replaceState({bridgeTicket:ticket}, '', '/');
 
-let socket, linked = false, pairing = false;
+let socket, account = null, linked = false, pairing = false;
+let reconnectTimer, probeTimer, checking = false, retryDelay = 1000;
 let page = 'home', people = [], recentOnly = false, visibleCount = 50;
-let selected = null, call = null, contactTimer, loading = false;
+let selected = null, call = null, contactTimer, loading = false, refreshPending = false;
 let awaitingEnd = false;
 let preferredLanguage = 'es';
 const languageSelectors = [$('homeLanguage'), $('callLanguage')];
@@ -36,15 +37,17 @@ function populateLanguages(languages, emptyLabel) {
   }
 }
 function updateControls() {
+  const online = socket?.readyState === 1;
+  const hasAccount = !!account || linked;
   $('accountLink').hidden = page !== 'home';
-  textAt('accountLink', linked ? '账号设置' : '关联账号');
-  $('linkPanel').hidden = linked;
-  $('pair').disabled = pairing || !!call || socket?.readyState !== 1;
-  $('reload').disabled = !linked || loading;
-  $('chooseNumber').disabled = !linked;
+  textAt('accountLink', hasAccount ? '账号设置' : '关联账号');
+  $('linkPanel').hidden = hasAccount || account === null;
+  $('pair').disabled = pairing || !!call || !online;
+  $('reload').disabled = !hasAccount || !online || loading;
+  $('chooseNumber').disabled = !hasAccount;
   const hasLanguage = !!$('homeLanguage').value;
   for (const select of languageSelectors) select.disabled = !hasLanguage || !!call || awaitingEnd;
-  $('audio').disabled = $('video').disabled = !linked || !hasLanguage || !!call || awaitingEnd;
+  $('audio').disabled = $('video').disabled = !online || checking || !linked || !selected || !hasLanguage || !!call || awaitingEnd;
   $('key').disabled = !!call;
   $('callBack').disabled = !!call;
   $('dialActions').hidden = !!call;
@@ -55,6 +58,11 @@ function send(command) {
   if (socket?.readyState !== 1) return false;
   socket.send(JSON.stringify(command));
   return true;
+}
+function connectionNote(message, retry=false) {
+  textAt('connectionNote',message);
+  $('connectionBar').hidden = !message;
+  $('reconnect').hidden = !retry;
 }
 function recentDate(seconds) {
   if (!seconds) return '';
@@ -126,14 +134,25 @@ function renderContacts() {
   $('empty').hidden = !empty;
 }
 function requestContacts() {
-  if (!linked || call || !send({cmd:'contacts'})) return;
+  if ((!account && !linked) || call) return;
+  if (loading) { refreshPending = true; return; }
+  if (!send({cmd:'contacts'})) return;
   loading = true;
   textAt('contactNote','正在读取已同步的联系人…');
   updateControls();
   renderContacts();
 }
+function finishContactRead(note) {
+  loading = false;
+  textAt('contactNote',note);
+  renderContacts();
+  if (refreshPending) {
+    refreshPending = false;
+    refreshLater();
+  }
+}
 function choose(person) {
-  if (!linked || call) return;
+  if ((!account && !linked) || call) return;
   selected = person;
   textAt('callName',displayName(person));
   textAt('callNumber',person.number && selected.name !== '+'+person.number ? '+'+person.number : '');
@@ -149,31 +168,55 @@ function setPairStatus(message, failed=false) {
   $('pairStatus').classList.toggle('problem',failed);
 }
 function refreshLater() {
-  clearTimeout(contactTimer);
-  contactTimer=setTimeout(requestContacts,350);
+  if (contactTimer) return;
+  contactTimer=setTimeout(() => { contactTimer=null; requestContacts(); },350);
 }
 function receiveEvent(data) {
   const {kind,text} = data;
   switch(kind) {
+    case 'pong':
+      clearTimeout(probeTimer); checking=false; break;
     case 'languages':
       populateLanguages(data.languages || [], '暂无可用语言');
       break;
+    case 'account': {
+      const next = text || '';
+      if (next !== account) {
+        linked = false;
+        people = []; selected = null; loading = refreshPending = false;
+        clearTimeout(contactTimer); contactTimer = null;
+        textAt('contactNote',''); $('search').value = ''; recentOnly = false; visibleCount = 50;
+        if (page==='call') { hangup(''); showPage('home'); }
+        account = next;
+        renderContacts();
+      }
+      if (!linked) connectionNote(account ? '正在连接 WhatsApp，可以先选联系人和语言。' : '', !!account);
+      if (account && !loading) requestContacts();
+      break;
+    }
     case 'code':
       textAt('code','配对码 ' + text);
       setPairStatus('请在官方 WhatsApp 中确认本次关联。');
       break;
     case 'linked':
       linked = true; pairing = false;
+      connectionNote('');
       textAt('code',''); setPairStatus(text);
       if(page==='settings') showPage('home');
-      requestContacts();
+      if (!loading) requestContacts();
+      break;
+    case 'offline':
+      linked = pairing = false;
+      connectionNote(text || 'WhatsApp 已断开，重新连接后即可拨打。', !!account);
+      if (call) hangup('WhatsApp 已断开，本次通话已结束。');
       break;
     case 'contacts':
+      if ((!account && !linked) || (data.account !== undefined && data.account !== account)) break;
       people = Array.isArray(data.contacts) ? data.contacts : [];
-      loading = false; textAt('contactNote',''); renderContacts(); break;
+      finishContactRead(''); break;
     case 'contactsChanged': refreshLater(); break;
     case 'contactsError':
-      loading = false; textAt('contactNote',text || '联系人读取失败，请刷新。'); renderContacts(); break;
+      finishContactRead(text || '联系人读取失败，请刷新。'); break;
     case 'dialing': case 'live':
       if(call){ call.sending=true; textAt('status',text); } break;
     case 'keyframe':
@@ -186,6 +229,7 @@ function receiveEvent(data) {
       stopMedia(); break;
     case 'error':
       textAt('code','');
+      if (!linked && account) connectionNote(text || 'WhatsApp 连接失败，请重试。',true);
       if(pairing || page==='settings') { pairing=false; setPairStatus(text,true); }
       else if(page==='call'){ textAt('status',text); stopMedia(); }
       else textAt('contactNote',text);
@@ -197,28 +241,79 @@ function receiveEvent(data) {
   }
   updateControls();
 }
+function resetConnectionState() {
+  clearTimeout(reconnectTimer);
+  clearTimeout(probeTimer);
+  clearTimeout(contactTimer);
+  contactTimer = null;
+  linked = false;
+  pairing = false;
+  loading = false;
+  refreshPending = false;
+  checking = false;
+  awaitingEnd = false;
+}
 function connect() {
-  socket = new WebSocket('ws://' + location.host + '/bridge?ticket=' + encodeURIComponent(ticket));
-  socket.binaryType='arraybuffer';
-  socket.onopen=updateControls;
-  socket.onclose=() => {
+  resetConnectionState();
+  if (!ticket) {
+    updateControls();
+    connectionNote('请从 iPhone 主屏幕重新打开声桥，以恢复本机连接。');
+    return;
+  }
+  const previous = socket;
+  const conn = new WebSocket('ws://' + location.host + '/bridge?ticket=' + encodeURIComponent(ticket));
+  socket = conn;
+  previous?.close();
+  conn.binaryType='arraybuffer';
+  updateControls();
+  connectionNote('正在连接声桥…',true);
+  // A socket can appear open after suspension without delivering its account state.
+  reconnectTimer=setTimeout(() => { if (socket === conn) connect(); },8000);
+  conn.onopen=() => {
+    if (socket !== conn) return;
+    send({cmd:'ping'});
+    updateControls();
+  };
+  conn.onclose=() => {
+    if (socket !== conn) return;
+    socket = null;
     if(call && !awaitingEnd) textAt('status','连接已断开，请重新连接后拨打。');
     if(pairing) setPairStatus('连接已断开，请重新关联。',true);
     stopMedia();
-    linked=pairing=loading=awaitingEnd=false;
-    clearTimeout(contactTimer);
-    populateLanguages([], '正在读取…');
-    people=[]; textAt('code',''); textAt('contactNote','');
+    resetConnectionState();
+    textAt('code',''); textAt('contactNote','');
+    connectionNote('声桥连接中断，正在重连。',true);
     renderContacts(); updateControls();
-    setTimeout(connect,1000);
+    reconnectTimer=setTimeout(connect,retryDelay);
+    retryDelay=Math.min(retryDelay*2,8000);
   };
-  socket.onmessage=event=>{
-    if (typeof event.data==='string') { receiveEvent(JSON.parse(event.data)); return; }
+  conn.onmessage=event=>{
+    if (socket !== conn) return;
+    if (typeof event.data==='string') {
+      const data=JSON.parse(event.data);
+      if (data.kind==='account' || data.kind==='linked') {
+        clearTimeout(reconnectTimer);
+        retryDelay=1000;
+      }
+      receiveEvent(data);
+      return;
+    }
     if (!call) return;
     const bytes = new Uint8Array(event.data);
     if (bytes[0]===1) play(call,bytes.slice(1));
     if (bytes[0]===2 && call.mode==='video') showFrame(call,bytes.subarray(1));
   };
+}
+function checkConnection() {
+  if (document.hidden || call || pairing) return;
+  if (!socket || socket.readyState > 1) { connect(); return; }
+  if (socket.readyState !== 1) return;
+  clearTimeout(probeTimer);
+  checking=true; updateControls();
+  probeTimer=setTimeout(() => {
+    if (!document.hidden && !call && !pairing) connect();
+  },8000);
+  send({cmd:'ping'});
 }
 function packet(current,type,bytes) {
   if(call!==current || !current.sending || socket.readyState!==1 || socket.bufferedAmount>500000) return;
@@ -343,7 +438,7 @@ async function prepare(current) {
   current.mic.connect(current.capture); current.capture.connect(current.muted); current.muted.connect(ctx.destination);
 }
 async function dial(mode) {
-  if (!selected || !linked || call || awaitingEnd) return;
+  if (!selected || !linked || checking || socket?.readyState !== 1 || call || awaitingEnd) return;
   const language = $('callLanguage').selectedOptions[0];
   if (!language?.value) return;
   const key=$('key').value.trim();
@@ -378,6 +473,13 @@ $('recent').onclick=()=>changeFilter(true);
 $('all').onclick=()=>changeFilter(false);
 $('search').oninput=()=>{visibleCount=50;renderContacts();};
 $('reload').onclick=requestContacts;
+$('reconnect').onclick=()=>{
+  if (socket?.readyState===1 && account && !linked) {
+    send({cmd:'pair',number:''});
+    connectionNote('正在重新连接已关联的 WhatsApp 账号。',true);
+    checkConnection();
+  } else connect();
+};
 $('chooseNumber').onclick=()=>{
   const number=digits($('peer').value);
   if(!validPhone(number)){textAt('manualError','请填写含国家区号的完整号码。'); return;}
@@ -395,5 +497,7 @@ $('audio').onclick=()=>dial('audio');
 $('video').onclick=()=>dial('video');
 $('end').onclick=()=>hangup('已挂断');
 window.addEventListener('pagehide',()=>hangup('已挂断'));
+window.addEventListener('pageshow',event=>{ if(event.persisted) checkConnection(); });
+document.addEventListener('visibilitychange',checkConnection);
 showPage('home');
 connect();
