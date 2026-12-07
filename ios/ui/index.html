@@ -21,11 +21,13 @@ h1,h2,p { margin:0 }
 h1 { font-size:32px; line-height:1.2; margin:12px 0 8px; letter-spacing:-.04em; overflow-wrap:anywhere }
 h2 { font-size:18px; line-height:1.35 }
 .small,.detail { color:var(--muted); font-size:14px }
-.lang { font-size:14px; color:var(--muted); margin-bottom:17px }
-button,input { font:inherit }
+.languageRow { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0 14px }
+.languageRow label { margin:0; color:var(--muted); font-size:14px }
+.languageRow select { min-height:44px; max-width:100%; padding:6px 10px; border:1px solid var(--line); border-radius:10px; color:var(--ink); background:white }
+button,input,select { font:inherit }
 button { color:var(--teal); background:transparent; padding:8px 10px; min-height:44px; border:0; border-radius:11px; font-weight:620; touch-action:manipulation }
 button:disabled { opacity:.42 }
-button:focus-visible,input:focus-visible { outline:3px solid #197a6b; outline-offset:2px }
+button:focus-visible,input:focus-visible,select:focus-visible { outline:3px solid #197a6b; outline-offset:2px }
 .primary,.secondary,.danger { padding:12px 16px; min-height:48px }
 .primary { background:var(--teal); color:white }.secondary { background:var(--soft); color:var(--ink) }.danger { background:#a3322c; color:white }
 .actions { margin-top:16px; flex-wrap:wrap }.actions button { flex:1 }
@@ -59,7 +61,8 @@ details summary { color:var(--teal); font-weight:600; cursor:pointer; min-height
 <body><main>
 <header><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>声桥</div><button id="accountLink">关联账号</button></header>
 <section id="home">
-  <h1>通话联系人</h1><p class="lang">WhatsApp · 普通话 ⇄ 西班牙语</p>
+  <h1>通话联系人</h1>
+  <div class="languageRow"><label for="homeLanguage">普通话 ⇄ 客户语言</label><select id="homeLanguage" disabled><option value="">正在读取…</option></select></div>
   <div id="linkPanel" class="panel linkpanel"><h2>连接你的 WhatsApp</h2><p class="small">关联测试号后，即可从同步到声桥的联系人中选择通话对象。</p><div class="actions"><button id="openPair" class="primary">关联测试号</button></div></div>
   <div class="line"><div class="row filters"><button id="all" aria-pressed="true">全部</button><button id="recent" aria-pressed="false">最近</button></div><button id="reload" disabled>刷新</button></div>
   <div class="search"><input id="search" type="search" aria-label="搜索联系人" placeholder="搜索姓名或号码" autocomplete="off"></div>
@@ -77,13 +80,14 @@ details summary { color:var(--teal); font-weight:600; cursor:pointer; min-height
 <section id="call" hidden>
   <button id="callBack">‹ 返回联系人</button>
   <div class="callhead"><span id="callAvatar" class="avatar" aria-hidden="true"></span><h1 id="callName"></h1><p id="callNumber" class="detail"></p></div>
-  <div class="panel"><h2 id="callTitle">选择通话方式</h2><p class="lang">普通话 ⇄ 西班牙语</p>
+  <div class="panel"><h2 id="callTitle">选择通话方式</h2>
+    <div class="languageRow"><label for="callLanguage">普通话 ⇄ 客户语言</label><select id="callLanguage" disabled><option value="">正在读取…</option></select></div>
     <details id="keyPanel" open><summary>翻译服务</summary><label for="key">火山同传 API Key</label><input id="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></details>
     <p class="small">请戴耳机并保持声桥在前台。双方语音会发送给火山引擎翻译。</p>
     <div class="actions" id="dialActions"><button id="audio" class="primary">语音通话</button><button id="video" class="secondary">视频通话</button></div>
     <div id="stage" hidden><canvas id="remote" aria-label="对方画面"></canvas><video id="local" autoplay muted playsinline aria-label="本机画面"></video></div>
     <p id="status" class="notice" role="status"></p><div class="actions" id="hangup" hidden><button id="end" class="danger">挂断</button></div>
   </div>
-  <div id="captions" class="panel captions" hidden><h2>通话译文</h2><span class="small">客户听到的西语</span><p id="out" class="caption"></p><span class="small">耳机里的中文</span><p id="in" class="caption"></p></div>
+  <div id="captions" class="panel captions" hidden><h2>通话译文</h2><span id="outLanguage" class="small">客户听到的译音</span><p id="out" class="caption"></p><span class="small">耳机里的中文</span><p id="in" class="caption"></p></div>
 </section>
 </main><script src="/app.js"></script></body></html>

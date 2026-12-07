@@ -7,6 +7,8 @@ let socket, linked = false, pairing = false;
 let page = 'home', people = [], recentOnly = false, visibleCount = 50;
 let selected = null, call = null, contactTimer, loading = false;
 let awaitingEnd = false;
+let preferredLanguage = 'es';
+const languageSelectors = [$('homeLanguage'), $('callLanguage')];
 const digits = text => text.trim().replace(/^\+/, '').replace(/[\s()-]/g, '');
 const validPhone = text => /^[1-9]\d{6,14}$/.test(text);
 const textAt = (id, text) => { $(id).textContent = text; };
@@ -17,6 +19,22 @@ function showPage(next) {
   updateControls();
   window.scrollTo(0,0);
 }
+function selectLanguage(code) {
+  preferredLanguage = code;
+  for (const select of languageSelectors) select.value = code;
+}
+function populateLanguages(languages, emptyLabel) {
+  for (const select of languageSelectors) {
+    select.replaceChildren();
+    for (const language of languages) select.add(new Option(language.name, language.code));
+    if (!languages.length) select.add(new Option(emptyLabel, ''));
+  }
+  if (languages.length) {
+    const preferred = languages.find(language => language.code === preferredLanguage);
+    const fallback = languages.find(language => language.code === 'es') || languages[0];
+    selectLanguage((preferred || fallback).code);
+  }
+}
 function updateControls() {
   $('accountLink').hidden = page !== 'home';
   textAt('accountLink', linked ? '账号设置' : '关联账号');
@@ -24,7 +42,9 @@ function updateControls() {
   $('pair').disabled = pairing || !!call || socket?.readyState !== 1;
   $('reload').disabled = !linked || loading;
   $('chooseNumber').disabled = !linked;
-  $('audio').disabled = $('video').disabled = !linked || !!call || awaitingEnd;
+  const hasLanguage = !!$('homeLanguage').value;
+  for (const select of languageSelectors) select.disabled = !hasLanguage || !!call || awaitingEnd;
+  $('audio').disabled = $('video').disabled = !linked || !hasLanguage || !!call || awaitingEnd;
   $('key').disabled = !!call;
   $('callBack').disabled = !!call;
   $('dialActions').hidden = !!call;
@@ -135,6 +155,9 @@ function refreshLater() {
 function receiveEvent(data) {
   const {kind,text} = data;
   switch(kind) {
+    case 'languages':
+      populateLanguages(data.languages || [], '暂无可用语言');
+      break;
     case 'code':
       textAt('code','配对码 ' + text);
       setPairStatus('请在官方 WhatsApp 中确认本次关联。');
@@ -184,6 +207,7 @@ function connect() {
     stopMedia();
     linked=pairing=loading=awaitingEnd=false;
     clearTimeout(contactTimer);
+    populateLanguages([], '正在读取…');
     people=[]; textAt('code',''); textAt('contactNote','');
     renderContacts(); updateControls();
     setTimeout(connect,1000);
@@ -320,21 +344,24 @@ async function prepare(current) {
 }
 async function dial(mode) {
   if (!selected || !linked || call || awaitingEnd) return;
+  const language = $('callLanguage').selectedOptions[0];
+  if (!language?.value) return;
   const key=$('key').value.trim();
   if(!key) {
     $('keyPanel').open=true; $('key').focus(); textAt('status','先输入火山同传 API Key，再发起通话。'); return;
   }
-  const current={mode,keyframe:true,nextPlay:0,dialSent:false,sending:false};
+  const current={mode,language:language.value,keyframe:true,nextPlay:0,dialSent:false,sending:false};
   call=current;
   textAt('callTitle',mode==='audio'?'语音通话':'视频通话');
   textAt('status',mode==='audio'?'正在开启麦克风…':'正在开启麦克风和摄像头…');
   textAt('out','等待发言'); textAt('in','等待对方发言');
+  textAt('outLanguage','客户听到的' + language.textContent);
   $('captions').hidden=false; $('keyPanel').open=false; updateControls();
   try {
     await prepare(current);
     if(call!==current) return;
     const destination=selected.id ? {target:selected.id} : {number:selected.number};
-    current.dialSent=send({cmd:'dial',...destination,key,mode});
+    current.dialSent=send({cmd:'dial',...destination,key,mode,language:current.language});
     if(!current.dialSent) throw Error('连接已断开，请重新连接');
   } catch(error) {
     if(call!==current) return;
@@ -344,6 +371,7 @@ async function dial(mode) {
 function changeFilter(recent) {
   recentOnly=recent; visibleCount=50; renderContacts();
 }
+for (const select of languageSelectors) select.onchange = () => selectLanguage(select.value);
 $('openPair').onclick=$('accountLink').onclick=()=>showPage('settings');
 $('settingsBack').onclick=$('callBack').onclick=()=>showPage('home');
 $('recent').onclick=()=>changeFilter(true);

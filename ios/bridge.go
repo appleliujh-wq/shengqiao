@@ -199,6 +199,11 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 		}
 	}
 	notify := func(kind, msg string) { b, _ := json.Marshal(event{kind, msg}); send(websocket.MessageText, b) }
+	languages, _ := json.Marshal(struct {
+		Kind      string         `json:"kind"`
+		Languages []callLanguage `json:"languages"`
+	}{"languages", customerLanguages})
+	send(websocket.MessageText, languages)
 	var call *mc.Call
 	var video bool
 	var out, in *speech
@@ -296,7 +301,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 			}
 			continue
 		}
-		var q struct{ Cmd, Number, Target, Key, Mode string }
+		var q struct{ Cmd, Number, Target, Key, Mode, Language string }
 		if json.Unmarshal(b, &q) != nil {
 			continue
 		}
@@ -333,13 +338,13 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 				continue
 			}
 			video = q.Mode != "audio"
-			notify("status", "正在建立中西双向翻译")
-			out, e = openSpeech(ctx, q.Key, "zh", "es")
-			if e != nil {
-				notify("error", e.Error())
-				return
+			language, ok := customerLanguage(q.Language)
+			if !ok {
+				notify("error", "请选择列表中的客户语言后重拨")
+				continue
 			}
-			in, e = openSpeech(ctx, q.Key, "es", "zh")
+			notify("status", "正在连接普通话与"+language.Name+"双向翻译")
+			out, in, e = openSpeechPair(ctx, astEndpoint, q.Key, language)
 			if e != nil {
 				notify("error", e.Error())
 				return

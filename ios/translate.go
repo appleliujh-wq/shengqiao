@@ -69,13 +69,50 @@ type speech struct {
 	input chan []byte
 }
 
-func openSpeech(ctx context.Context, key, from, to string) (*speech, error) {
+type callLanguage struct {
+	Code string `json:"code"`
+	Name string `json:"name"`
+}
+
+var customerLanguages = []callLanguage{
+	{"es", "西班牙语"}, {"en", "英语"}, {"ar", "阿拉伯语"}, {"ru", "俄语"},
+	{"fr", "法语"}, {"pt", "葡萄牙语（巴西）"}, {"de", "德语"}, {"vi", "越南语"},
+}
+
+func customerLanguage(code string) (callLanguage, bool) {
+	if code == "" {
+		code = "es"
+	} // Earlier clients only offered Spanish.
+	for _, language := range customerLanguages {
+		if language.Code == code {
+			return language, true
+		}
+	}
+	return callLanguage{}, false
+}
+
+const astEndpoint = "wss://openspeech.bytedance.com/api/v4/ast/v2/translate"
+
+func openSpeechPair(ctx context.Context, endpoint, key string, language callLanguage) (*speech, *speech, error) {
+	out, err := openSpeech(ctx, endpoint, key, "zh", language.Code)
+	if err != nil {
+		return nil, nil, fmt.Errorf("普通话 → %s：%w", language.Name, err)
+	}
+	in, err := openSpeech(ctx, endpoint, key, language.Code, "zh")
+	if err != nil {
+		out.conn.CloseNow()
+		return nil, nil, fmt.Errorf("%s → 普通话：%w", language.Name, err)
+	}
+	return out, in, nil
+}
+
+func openSpeech(ctx context.Context, endpoint, key, from, to string) (*speech, error) {
 	timeout, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	h := http.Header{}
 	h.Set("X-Api-Key", key)
 	h.Set("X-Api-Resource-Id", "volc.service_type.10053")
-	c, r, e := websocket.Dial(timeout, "wss://openspeech.bytedance.com/api/v4/ast/v2/translate", &websocket.DialOptions{HTTPHeader: h})
+	c, r, e := websocket.Dial(timeout, endpoint, &websocket.DialOptions{HTTPHeader: h})
 	if e != nil {
 		if r != nil {
 			return nil, fmt.Errorf("火山引擎 HTTP %d", r.StatusCode)
