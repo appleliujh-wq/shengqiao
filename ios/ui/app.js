@@ -14,6 +14,8 @@ let testId = 0, testTimer, speechTest;
 const vault = window.webkit?.messageHandlers?.shengqiaoKey;
 let keyEdited = false, keyStored = false, vaultBusy = false;
 const languageSelectors = [$('homeLanguage'), $('callLanguage'), $('settingsLanguage')];
+const callPhases = ['dialing','ringing','accepted','sendReady','live'];
+const canSendMedia = current => current.phase === 'sendReady' || current.phase === 'live';
 const digits = text => text.trim().replace(/^\+/, '').replace(/[\s()-]/g, '');
 const validPhone = text => /^[1-9]\d{6,14}$/.test(text);
 const textAt = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
@@ -334,15 +336,20 @@ function receiveEvent(data) {
     case 'contactsChanged': refreshLater(); break;
     case 'contactsError':
       finishContactRead(text || '联系人读取失败，请刷新。'); break;
-    case 'dialing': case 'live':
-      if(call){ call.sending=true; textAt('status',text); } break;
+    case 'dialing': case 'ringing': case 'accepted': case 'sendReady': case 'live':
+      if (call?.dialSent && callPhases.indexOf(kind) >= callPhases.indexOf(call.phase)) {
+        call.phase = kind;
+        if (canSendMedia(call)) $('captions').hidden = false;
+        if (text) textAt('status',text);
+      }
+      break;
     case 'keyframe':
       if(call) call.keyframe=true; break;
     case 'in': case 'out':
       if(call) textAt(kind,text); break;
     case 'ended':
       textAt('code','');
-      if(page==='call') textAt('status',text);
+      if (call && page==='call') textAt('status',text || '通话已结束。');
       stopMedia(); break;
     case 'error':
       textAt('code','');
@@ -434,7 +441,7 @@ function checkConnection() {
   send({cmd:'ping'});
 }
 function packet(current,type,bytes) {
-  if(call!==current || !current.sending || socket.readyState!==1 || socket.bufferedAmount>500000) return;
+  if(call!==current || !canSendMedia(current) || socket?.readyState!==1 || socket.bufferedAmount>500000) return;
   const buf = new Uint8Array(bytes.byteLength+1);
   buf[0]=type; buf.set(bytes,1); socket.send(buf);
 }
@@ -512,7 +519,7 @@ async function startVideo(current) {
   const graphics=canvas.getContext('2d');
   let frames=0;
   current.timer=setInterval(()=>{
-    if(!current.sending || current.encoder.encodeQueueSize>1) return;
+    if(!canSendMedia(current) || current.encoder.encodeQueueSize>1) return;
     graphics.drawImage(local,0,0,canvas.width,canvas.height);
     const frame=new VideoFrame(canvas,{timestamp:Math.round(performance.now()*1000)});
     try {
@@ -542,7 +549,7 @@ async function prepare(current) {
   current.muted=ctx.createGain(); current.muted.gain.value=0;
   let phase=0,sum=0,count=0;
   current.capture.onaudioprocess=event=>{
-    if(!current.sending) return;
+    if(!canSendMedia(current)) return;
     const out=[];
     for(const value of event.inputBuffer.getChannelData(0)){
       sum+=value; count++; phase+=16000;
@@ -563,19 +570,20 @@ async function dial(mode) {
   if(!key) {
     openSettings(); $('key').focus(); return;
   }
-  const current={mode,language:language.value,keyframe:true,nextPlay:0,dialSent:false,sending:false};
+  const current={mode,language:language.value,keyframe:true,nextPlay:0,dialSent:false,phase:'preparing'};
   call=current;
   textAt('callTitle',mode==='audio'?'语音通话':'视频通话');
   textAt('status',mode==='audio'?'正在开启麦克风…':'正在开启麦克风和摄像头…');
   textAt('out','等待发言'); textAt('in','等待对方发言');
   textAt('outLanguage','客户听到的' + language.textContent);
-  $('captions').hidden=false; updateControls();
+  $('captions').hidden=true; updateControls();
   try {
     await prepare(current);
     if(call!==current) return;
     const destination=selected.id ? {target:selected.id} : {number:selected.number};
     current.dialSent=send({cmd:'dial',...destination,key,mode,language:current.language});
     if(!current.dialSent) throw Error('连接已断开，请重新连接');
+    textAt('status','正在准备 WhatsApp 呼叫…');
   } catch(error) {
     if(call!==current) return;
     textAt('status','无法开始通话：'+error.message); stopMedia();

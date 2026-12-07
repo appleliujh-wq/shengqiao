@@ -25,10 +25,11 @@ class Element {
     if (this.children.length === 1) this.value = option.value;
   }
   get options() { return this.children; }
+  get selectedOptions() { return this.children.filter(option => option.value === this.value); }
   setAttribute() {}
 }
 
-function openPage(hash, previousState = null) {
+function openPage(hash, previousState = null, runtime = {}) {
   const location = new URL('http://127.0.0.1:12345/' + hash);
   const history = {
     state: previousState,
@@ -57,14 +58,14 @@ function openPage(hash, previousState = null) {
       this.readyState = 1;
       socket = this;
     }
-    send(value) { commands.push(JSON.parse(value)); }
+    send(value) { commands.push(typeof value === 'string' ? JSON.parse(value) : value); }
     close() { this.readyState = 3; this.onclose?.({}); }
   }
   const window = { scrollTo() {}, addEventListener() {} };
   const document = { getElementById: get, createElement: () => new Element(), addEventListener() {}, visibilityState: 'visible' };
   vm.runInNewContext(script, {
     window, document, location, history, Option, WebSocket, URL,
-    clearTimeout() {}, setTimeout() { return 1; }
+    clearTimeout() {}, setTimeout() { return 1; }, clearInterval() {}, ...runtime
   });
   socket?.onopen?.({});
   const emit = (kind, fields = {}) => socket.onmessage({ data: JSON.stringify({ kind, ...fields }) });
@@ -156,4 +157,59 @@ test('checking both translation directions works before pairing, and changing se
   selection.onchange();
   assert.doesNotMatch(page.get('serviceStatus').textContent, /通过/);
   assert.equal(page.commands.some(c => c.cmd === 'pair' || c.cmd === 'dial'), false);
+});
+
+test('submitting a call keeps microphone frames local until the peer has accepted and translation is ready', async () => {
+  let capture, stopped = false;
+  const node = () => ({ connect() {}, disconnect() {} });
+  class AudioContext {
+    sampleRate = 48000;
+    async resume() {}
+    async close() {}
+    createMediaStreamSource() { return node(); }
+    createScriptProcessor() { capture = node(); return capture; }
+    createGain() { return { ...node(), gain: {} }; }
+  }
+  const track = { stop() { stopped = true; } };
+  const navigator = {mediaDevices: {getUserMedia: async () => ({getTracks: () => [track]})}};
+  const page = openPage('#' + ticket, null, {AudioContext, navigator});
+  openCustomer(page);
+  await page.get('audio').onclick();
+  assert.equal(page.commands.at(-1).cmd, 'dial');
+  const sample = {inputBuffer: {getChannelData: () => Float32Array.of(0, 0, 0)}};
+  for (const [kind, text] of [
+    ['dialing','等待对方设备回执'],
+    ['ringing','已收到设备回执'],
+    ['accepted','对方已接听，正在连接翻译']
+  ]) {
+    page.emit(kind, {text});
+    assert.equal(page.get('status').textContent, text);
+    capture.onaudioprocess(sample);
+    assert.equal(page.commands.at(-1).cmd, 'dial');
+    assert.equal(page.get('captions').hidden, true);
+  }
+  page.emit('sendReady', {text:'对方已接听，翻译已就绪，可以先说话'});
+  assert.equal(page.get('captions').hidden, false);
+  capture.onaudioprocess(sample);
+  assert.equal(page.commands.at(-1)[0], 1);
+  page.emit('live', {text:'已收到对方音频，双向翻译已就绪'});
+  page.emit('dialing', {text:'等待回执'});
+  assert.equal(page.get('status').textContent, '已收到对方音频，双向翻译已就绪');
+  assert.equal(page.get('captions').hidden, false);
+  capture.onaudioprocess(sample);
+  assert.equal(page.commands.at(-1)[0], 1);
+  page.emit('ended', {text:'对方已挂断'});
+  page.emit('ended', {text:'通话已结束'});
+  assert.equal(page.get('status').textContent, '对方已挂断');
+  assert.equal(stopped, true);
+  assert.equal(capture.onaudioprocess, null);
+
+  stopped = false;
+  await page.get('audio').onclick();
+  page.emit('dialing', {text:'等待对方设备回执'});
+  page.emit('ended', {text:'未收到对方设备回执，呼叫已结束'});
+  assert.equal(page.get('status').textContent, '未收到对方设备回执，呼叫已结束');
+  assert.equal(page.get('captions').hidden, true);
+  assert.equal(page.get('audio').disabled, false);
+  assert.equal(stopped, true);
 });

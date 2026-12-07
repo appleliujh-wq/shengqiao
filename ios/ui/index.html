@@ -104,8 +104,9 @@ details summary { color:var(--teal); font-weight:600; cursor:pointer; min-height
     <div class="line"><span id="callServiceStatus" class="small"></span><button id="callService">翻译设置</button></div>
     <p class="small">请戴耳机并保持声桥在前台。双方语音会发送给火山引擎翻译。</p>
     <div class="actions" id="dialActions"><button id="audio" class="primary">语音通话</button><button id="video" class="secondary">视频通话</button></div>
+    <p id="status" class="notice" role="status" aria-atomic="true"></p>
     <div id="stage" hidden><canvas id="remote" aria-label="对方画面"></canvas><video id="local" autoplay muted playsinline aria-label="本机画面"></video></div>
-    <p id="status" class="notice" role="status"></p><div class="actions" id="hangup" hidden><button id="end" class="danger">挂断</button></div>
+    <div class="actions" id="hangup" hidden><button id="end" class="danger">挂断</button></div>
   </div>
   <div id="captions" class="panel captions" hidden><h2>通话译文</h2><span id="outLanguage" class="small">客户听到的译音</span><p id="out" class="caption"></p><span class="small">耳机里的中文</span><p id="in" class="caption"></p></div>
 </section>

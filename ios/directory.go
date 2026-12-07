@@ -117,7 +117,7 @@ func (d *directory) onEvent(raw any) {
 			}
 			rows = append(rows, chatRow{jid, firstName(c.GetDisplayName(), c.GetName(), c.GetUsername()), int64(max(c.GetConversationTimestamp(), c.GetLastMsgTimestamp()))})
 		}
-		d.remember(rows)
+		d.remember(d.client.Store.GetJID(), rows)
 		d.signal()
 	case *events.Message:
 		jid := directJID(e.Info.Chat)
@@ -128,7 +128,7 @@ func (d *directory) onEvent(raw any) {
 		if !e.Info.IsFromMe {
 			name = e.Info.PushName
 		}
-		d.remember([]chatRow{{jid, name, e.Info.Timestamp.Unix()}})
+		d.remember(d.client.Store.GetJID(), []chatRow{{jid, name, e.Info.Timestamp.Unix()}})
 	case *events.DeleteChat:
 		if peer := directJID(e.JID); !peer.IsEmpty() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -147,8 +147,7 @@ func (d *directory) onEvent(raw any) {
 	}
 }
 
-func (d *directory) remember(rows []chatRow) {
-	owner := d.client.Store.GetJID()
+func (d *directory) remember(owner types.JID, rows []chatRow) {
 	if len(rows) == 0 || owner.IsEmpty() {
 		return
 	}

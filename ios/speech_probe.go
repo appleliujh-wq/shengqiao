@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -74,9 +76,12 @@ func (s *speech) confirmAndFinish(ctx context.Context) directionResult {
 // Only the bridge's command loop modifies the pending test. Finishing or
 // cancelling a test releases both provider sessions before the next dial.
 type pendingSpeechTest struct {
-	id     string
-	cancel context.CancelFunc
-	done   chan struct{}
+	id      string
+	cancel  context.CancelFunc
+	done    chan struct{}
+	keyHash [sha256.Size]byte
+	started time.Time
+	result  *speechTestResult // read by the command loop only after done closes
 }
 
 func (p *pendingSpeechTest) stop() {
@@ -99,6 +104,7 @@ func (p *pendingSpeechTest) start(ctx context.Context, endpoint, id, key, code s
 		send(websocket.MessageText, b)
 	}
 	key = strings.TrimSpace(key)
+	p.keyHash, p.started, p.result = sha256.Sum256([]byte(key)), time.Now(), &result
 	language, ok := customerLanguage(code)
 	var problem string
 	switch {
@@ -174,4 +180,37 @@ func (p *pendingSpeechTest) start(ctx context.Context, endpoint, id, key, code s
 			publish()
 		}
 	}()
+}
+
+// Check credentials before contacting the recipient. Release the probe sockets
+// before the invitation so an idle translation stream cannot interrupt ringing.
+func (p *pendingSpeechTest) verifyForDial(ctx context.Context, endpoint, key string, language callLanguage) error {
+	if p.done != nil {
+		select {
+		case <-p.done:
+			if p.result.Language == language.Code && p.keyHash == sha256.Sum256([]byte(strings.TrimSpace(key))) &&
+				time.Since(p.started) < 2*time.Minute && p.result.Done && p.result.Out.State == "ok" && p.result.In.State == "ok" {
+				return nil
+			}
+		default:
+		}
+	}
+	p.start(ctx, endpoint, "dial_check", key, language.Code, false, func(websocket.MessageType, []byte) {})
+	if p.done != nil {
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p.result.Out.State != "ok" {
+		return fmt.Errorf("普通话 → %s：%s", language.Name, p.result.Out.Message)
+	}
+	if p.result.In.State != "ok" {
+		return fmt.Errorf("%s → 普通话：%s", language.Name, p.result.In.Message)
+	}
+	return nil
 }

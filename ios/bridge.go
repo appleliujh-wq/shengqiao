@@ -232,11 +232,32 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 	var video bool
 	var out, in *speech
 	var probe pendingSpeechTest
+	var progress outboundProgress
+	var deadline <-chan time.Time
+	var pendingTranslation <-chan callSpeechPair
+	var speechKey string
+	var callLanguageSetting callLanguage
+	var incomingPCM chan []byte
+	var translated *frameSource
+	callEvents := make(chan event, 8)
+	signal := func(kind, reason string) {
+		select {
+		case callEvents <- event{kind, reason}:
+		case <-ctx.Done():
+		}
+	}
+	var failOnce sync.Once
+	failTranslation := func() {
+		failOnce.Do(func() { signal("translationFailed", "") })
+	}
 	defer func() {
 		cancel()
 		probe.stop()
-		if call != nil {
+		if call != nil && call.State() != mc.CallPhaseEnded {
 			call.Hangup()
+		}
+		if translated != nil {
+			translated.Close()
 		}
 		if out != nil {
 			out.conn.CloseNow()
@@ -272,7 +293,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 	linkEvents := make(chan any, 8)
 	handler := h.wa.AddEventHandler(func(e any) {
 		switch e.(type) {
-		case *events.Connected, *events.Disconnected, *events.StreamReplaced, *events.LoggedOut:
+		case *events.Connected, *events.Disconnected, *events.StreamReplaced, *events.LoggedOut, *events.CallPreAccept:
 			select {
 			case linkEvents <- e:
 			case <-ctx.Done():
@@ -329,8 +350,57 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 		var msg message
 		select {
 		case msg = <-incoming:
+		case <-deadline:
+			if progress.canSend() {
+				deadline = nil
+				notify("status", "尚未收到对方语音。你可以先说话，并请对方检查麦克风。")
+				continue
+			}
+			notify("ended", progress.timeoutText())
+			return
+		case result := <-pendingTranslation:
+			pendingTranslation = nil
+			out, in = result.out, result.in
+			if result.err != nil {
+				notify("error", "接通后无法启动翻译："+result.err.Error())
+				return
+			}
+			in.input = incomingPCM
+			out.run(ctx, translated.push, func(s string) { notify("out", s) }, failTranslation)
+			in.run(ctx, func(b []byte) { send(websocket.MessageBinary, append([]byte{1}, b...)) }, func(s string) { notify("in", s) }, failTranslation)
+			progress.translationReady = true
+			if progress.markLive(notify) {
+				deadline = nil
+			} else {
+				notify("sendReady", "对方已接听，翻译已就绪。你可以先说话，正在等待对方语音。")
+			}
+			continue
+		case ev := <-callEvents:
+			switch ev.Kind {
+			case "ended":
+				notify("ended", progress.endText(ev.Text))
+				return
+			case "translationFailed":
+				notify("error", "翻译连接中断或音频积压，本次通话已结束")
+				return
+			case "accepted", "media":
+				if progress.accept(ev.Kind == "media", notify) {
+					deadline = time.After(mediaWait)
+					pendingTranslation = connectCallSpeech(ctx, speechKey, callLanguageSetting)
+					speechKey = ""
+				}
+				if progress.markLive(notify) {
+					deadline = nil
+				}
+			}
+			continue
 		case e := <-linkEvents:
-			switch e.(type) {
+			switch ev := e.(type) {
+			case *events.CallPreAccept:
+				if call != nil && ev.CallID == call.ID() {
+					progress.deviceReceipt(notify)
+				}
+				continue
 			case *events.Connected:
 				revoked = false
 				notify("account", account())
@@ -360,7 +430,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 		typ, b := msg.typ, msg.body
 		var e error
 		if typ == websocket.MessageBinary {
-			if len(b) < 2 || call == nil {
+			if len(b) < 2 || call == nil || !progress.canSend() {
 				continue
 			}
 			switch b[0] {
@@ -415,6 +485,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 				startPairing(q.Number)
 			}
 		case "dial":
+			owner := h.wa.Store.GetJID()
 			target := dialTarget(q.Target, q.Number)
 			if call != nil || revoked || target.IsEmpty() || q.Key == "" || !h.wa.IsLoggedIn() || !h.wa.IsConnected() {
 				notify("error", "检查测试号、对方号码及火山 Key")
@@ -430,53 +501,39 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 				notify("error", "请选择列表中的客户语言后重拨")
 				continue
 			}
-			probe.stop()
-			notify("status", "正在连接普通话与"+language.Name+"双向翻译")
-			out, in, e = openSpeechPair(ctx, astEndpoint, q.Key, language)
-			if e != nil {
-				notify("error", e.Error())
+			notify("status", "正在确认双向翻译服务")
+			if err := probe.verifyForDial(ctx, astEndpoint, q.Key, language); err != nil {
+				notify("error", "翻译服务未就绪，尚未向对方发出邀请。"+err.Error())
 				continue
 			}
+			notify("status", "正在向 WhatsApp 申请呼叫并发送邀请")
 			dialCtx, end := context.WithTimeout(ctx, 25*time.Second)
 			call, e = h.phone.CallWithOptions(dialCtx, target.String(), mc.CallOptions{Video: video})
 			end()
 			if e != nil {
-				out.conn.CloseNow()
-				in.conn.CloseNow()
-				out, in = nil, nil
-				notify("error", "WhatsApp 拨号失败，请检查连接及对方账号")
+				notify("error", callDialError(e))
 				continue
 			}
 			c := call
-			src := &frameSource{}
-			c.Play(src)
-			fail := func() {
-				if ctx.Err() == nil {
-					notify("error", "翻译连接中断，本次通话已结束")
-					cancel()
-				}
+			deadline = time.After(inviteWait)
+			speechKey, callLanguageSetting = q.Key, language
+			c.OnEnd(func(reason string) { signal("ended", reason) })
+			c.OnPeerAccept(func() { signal("accepted", "") })
+			c.OnReady(func() { signal("media", "") })
+			// Only OnPeerAccept replays transitions that preceded registration.
+			switch c.State() {
+			case mc.CallPhaseEnded:
+				// Reconcile a termination that predated listener registration.
+				// Prefer a specific reason already queued by OnEnd.
+				signal("ended", "")
+				continue
+			case mc.CallPhaseActive:
+				signal("media", "")
 			}
-			out.run(ctx, src.push, func(s string) { notify("out", s) }, fail)
-			in.run(ctx, func(b []byte) { send(websocket.MessageBinary, append([]byte{1}, b...)) }, func(s string) { notify("in", s) }, fail)
-			c.Receive(mc.SinkFunc(func(a []float32) {
-				pcm := make([]byte, len(a)*2)
-				for i, v := range a {
-					binary.LittleEndian.PutUint16(pcm[i*2:], uint16(int16(max(float32(-1), min(float32(.999969), v))*32768)))
-				}
-				select {
-				case in.input <- pcm:
-				default:
-					fail()
-				}
-			}))
-			if video {
-				c.ReceiveVideo(mc.VideoSinkFunc(func(b []byte) { send(websocket.MessageBinary, append([]byte{2}, b...)) }))
-				c.OnVideoKeyframeRequest(func() { notify("keyframe", "") })
-			}
-			c.OnReady(func() { notify("live", "WhatsApp 媒体已接通") })
-			c.OnEnd(func(string) { notify("ended", "通话已结束"); cancel() })
-			notify("dialing", "已发起 WhatsApp 呼叫，等待对方接听")
-			h.directory.remember([]chatRow{{jid: target, last: time.Now().Unix()}})
+			incomingPCM = make(chan []byte, int(mediaWait/time.Millisecond)*mc.SampleRate/(1000*mc.FrameSamples))
+			translated = attachCallMedia(c, video, incomingPCM, failTranslation, notify, send)
+			notify("dialing", "呼叫邀请已发出，等待对方设备回执")
+			go h.directory.remember(owner, []chatRow{{jid: target, last: time.Now().Unix()}})
 		default:
 			notify("error", "不支持的操作")
 		}
