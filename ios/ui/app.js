@@ -19,6 +19,11 @@ const canSendMedia = current => current.phase === 'sendReady' || current.phase =
 const digits = text => text.trim().replace(/^\+/, '').replace(/[\s()-]/g, '');
 const validPhone = text => /^[1-9]\d{6,14}$/.test(text);
 const textAt = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
+const bundleVersion = /\bShengqiaoIOS\/(\d+(?:\.\d+){0,2})-([\da-z.]+)(?=\s|$)/i.exec(globalThis.navigator?.userAgent || '');
+if (bundleVersion) {
+  textAt('appVersion','v' + bundleVersion[1] + ' (' + bundleVersion[2] + ')');
+  $('appVersion').hidden = false;
+}
 
 function showPage(next) {
   page = next;
@@ -58,11 +63,15 @@ function renderService() {
   const language = Array.from($('settingsLanguage').options).find(x => x.value === preferredLanguage)?.textContent || '客户语言';
   let state = key ? '尚未测试' : '尚未设置';
   if (speechTest?.pending) state = '正在测试…';
-  else if (speechTest?.verified) state = '双向连接测试通过 · ' + speechTest.time;
+  else if (speechTest?.verified) state = '上次双向测试通过 · ' + speechTest.time;
   else if (speechTest?.note) state = speechTest.note;
   textAt('serviceStatus',state);
   textAt('homeServiceStatus','火山同传 · ' + state);
-  textAt('callServiceStatus','火山同传 · ' + state);
+  let callService = state;
+  if (call && callPhases.includes(call.phase)) {
+    callService = canSendMedia(call) ? '本次双向翻译已就绪' : '本次双向翻译预检通过';
+  }
+  textAt('callServiceStatus','火山同传 · ' + callService);
   for (const [id, label, result] of [['testOut','普通话 → ' + language,speechTest?.out],['testIn',language + ' → 普通话',speechTest?.in]]) {
     const status = result?.state === 'ok' ? '已连通' : result?.state === 'error' ? result.message || '连接失败' : speechTest?.pending ? '测试中…' : '未测试';
     textAt(id,label + '　' + status);
@@ -80,7 +89,8 @@ function testSpeech() {
   if (!key || !language || call || speechTest?.pending) return;
   const id = String(++testId);
   if (!send({cmd:'testSpeech',id,key,language})) {
-    clearSpeechTest('声桥连接中断，请重连后再测。');
+    clearSpeechTest();
+    connectionNote('声桥本机连接中断，重连后可测试翻译。',true);
   } else {
     speechTest = {id,language,pending:true};
     testTimer = setTimeout(() => {
@@ -326,8 +336,11 @@ function receiveEvent(data) {
       break;
     case 'offline':
       linked = pairing = false;
-      connectionNote(text || 'WhatsApp 已断开，重新连接后即可拨打。', !!account);
-      if (call) hangup('WhatsApp 已断开，本次通话已结束。');
+      connectionNote(text || 'WhatsApp 已断开，重新连接后即可拨打。', !!account && !call);
+      if (call && !call.dialSent) {
+        stopMedia();
+        textAt('status','WhatsApp 连接已断开，尚未发出本次呼叫。');
+      }
       break;
     case 'contacts':
       if ((!account && !linked) || (data.account !== undefined && data.account !== account)) break;
@@ -366,7 +379,7 @@ function receiveEvent(data) {
   updateControls();
 }
 function resetConnectionState() {
-  if (speechTest?.pending || speechTest?.verified) clearSpeechTest('声桥连接已中断，请重新测试。');
+  if (speechTest?.pending) clearSpeechTest();
   clearTimeout(reconnectTimer);
   clearTimeout(probeTimer);
   clearTimeout(contactTimer);
@@ -402,7 +415,14 @@ function connect() {
   conn.onclose=() => {
     if (socket !== conn) return;
     socket = null;
-    if(call && !awaitingEnd) textAt('status','连接已断开，请重新连接后拨打。');
+    if(call && !awaitingEnd) {
+      const lastStage = {
+        accepted:'对方已接听，正在建立通话连接。',
+        sendReady:'对方已接听，翻译已就绪，尚未收到对方语音。',
+        live:'已收到对方语音，双向翻译已就绪。'
+      }[call.phase];
+      textAt('status',(lastStage || '') + '声桥本机连接中断，通话已结束。');
+    }
     if(pairing) setPairStatus('连接已断开，请重新关联。',true);
     stopMedia();
     resetConnectionState();

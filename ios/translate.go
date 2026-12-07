@@ -108,33 +108,37 @@ func speechHTTPFailure(status int) error {
 	return fmt.Errorf("火山引擎返回 HTTP %d。%s", status, hint)
 }
 
-func checkSpeechStart(frame []byte, sessionID string) error {
-	event, _, _, err := response(frame)
-	if err != nil {
-		return errors.New("无法识别火山引擎的会话响应，请重试。")
-	}
+// The provider's optional text may contain private request data. Only read
+// the structured session ID and numeric status when reporting failures.
+func speechStatus(frame []byte, sessionID string) (uint64, error) {
 	var status uint64
 	for len(frame) > 0 {
 		n, typ, k := protowire.ConsumeTag(frame)
+		if k < 0 {
+			return 0, protowire.ParseError(k)
+		}
 		frame = frame[k:]
 		size := protowire.ConsumeFieldValue(n, typ, frame)
+		if size < 0 {
+			return 0, protowire.ParseError(size)
+		}
 		if n == 1 && typ == protowire.BytesType {
 			meta, _ := protowire.ConsumeBytes(frame)
 			for len(meta) > 0 {
 				field, tagType, head := protowire.ConsumeTag(meta)
 				if head < 0 {
-					return errors.New("火山引擎返回了无效的会话信息，请重试。")
+					return 0, protowire.ParseError(head)
 				}
 				meta = meta[head:]
 				length := protowire.ConsumeFieldValue(field, tagType, meta)
 				if length < 0 {
-					return errors.New("火山引擎返回了无效的会话信息，请重试。")
+					return 0, protowire.ParseError(length)
 				}
 				switch {
 				case field == 1 && tagType == protowire.BytesType:
 					id, _ := protowire.ConsumeString(meta)
 					if id != "" && id != sessionID {
-						return errors.New("火山引擎返回了其他会话的响应，请重试。")
+						return 0, errors.New("火山引擎返回了其他会话的响应，请重试。")
 					}
 				case field == 3 && tagType == protowire.VarintType:
 					status, _ = protowire.ConsumeVarint(meta)
@@ -143,6 +147,15 @@ func checkSpeechStart(frame []byte, sessionID string) error {
 			}
 		}
 		frame = frame[size:]
+	}
+	return status, nil
+}
+
+func checkSpeechStart(frame []byte, sessionID string) error {
+	event, _, _, err := response(frame)
+	status, metaErr := speechStatus(frame, sessionID)
+	if err != nil || metaErr != nil {
+		return errors.New("无法识别火山引擎的会话响应，请重试。")
 	}
 	if status != 0 && status != 20000000 {
 		return fmt.Errorf("火山引擎拒绝启动同传（服务码 %d），请检查服务配置或稍后重试。", status)
@@ -161,19 +174,6 @@ func speechNetworkFailure(ctx context.Context) error {
 		return errors.New("连接测试已取消。")
 	}
 	return errors.New("与火山引擎的连接失败，请检查网络后重试。")
-}
-
-func openSpeechPair(ctx context.Context, endpoint, key string, language callLanguage) (*speech, *speech, error) {
-	out, err := openSpeech(ctx, endpoint, key, "zh", language.Code)
-	if err != nil {
-		return nil, nil, fmt.Errorf("普通话 → %s：%w", language.Name, err)
-	}
-	in, err := openSpeech(ctx, endpoint, key, language.Code, "zh")
-	if err != nil {
-		out.conn.CloseNow()
-		return nil, nil, fmt.Errorf("%s → 普通话：%w", language.Name, err)
-	}
-	return out, in, nil
 }
 
 func openSpeech(ctx context.Context, endpoint, key, from, to string) (*speech, error) {
@@ -216,15 +216,51 @@ func openSpeech(ctx context.Context, endpoint, key, from, to string) (*speech, e
 	c.SetReadLimit(8 << 20)
 	return s, nil
 }
-func (s *speech) run(ctx context.Context, audio func([]byte), caption func(string), fail func()) {
+
+// AST expects an 80 ms PCM16 packet every 80 ms. WhatsApp delivers 60 ms
+// frames, and a muted or still-connecting peer may deliver no frames.
+const (
+	speechPeriod = 80 * time.Millisecond
+	speechBytes  = 16000 * 2 * 80 / 1000
+)
+
+func speechPacket(input <-chan []byte, remaining *[]byte) []byte {
+	packet := make([]byte, speechBytes)
+	for n := 0; n < len(packet); {
+		if len(*remaining) == 0 {
+			select {
+			case b, ok := <-input:
+				if !ok {
+					return packet
+				}
+				*remaining = b
+			default:
+				return packet
+			}
+		}
+		used := copy(packet[n:], *remaining)
+		n += used
+		*remaining = (*remaining)[used:]
+	}
+	return packet
+}
+
+func (s *speech) run(ctx context.Context, audio func([]byte), caption func(string), fail func(string)) {
 	go func() {
+		tick := time.NewTicker(speechPeriod)
+		defer tick.Stop()
+		var remaining []byte
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case b := <-s.input:
-				if s.conn.Write(ctx, websocket.MessageBinary, join(request(s.id, 200), field(4, field(14, b)))) != nil {
-					fail()
+			case <-tick.C:
+				b := speechPacket(s.input, &remaining)
+				writeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				err := s.conn.Write(writeCtx, websocket.MessageBinary, join(request(s.id, 200), field(4, field(14, b))))
+				cancel()
+				if err != nil {
+					fail("向火山引擎发送音频失败")
 					return
 				}
 			}
@@ -232,14 +268,14 @@ func (s *speech) run(ctx context.Context, audio func([]byte), caption func(strin
 	}()
 	go func() {
 		for {
-			_, b, e := s.conn.Read(ctx)
+			typ, b, e := s.conn.Read(ctx)
 			if e != nil {
-				fail()
+				fail("火山引擎连接中断")
 				return
 			}
 			ev, d, t, e := response(b)
-			if e != nil {
-				fail()
+			if e != nil || typ != websocket.MessageBinary {
+				fail("火山引擎返回了无效的响应")
 				return
 			}
 			switch ev {
@@ -250,7 +286,12 @@ func (s *speech) run(ctx context.Context, audio func([]byte), caption func(strin
 			case 655:
 				caption(t)
 			case 51, 151, 152, 153:
-				fail()
+				status, err := speechStatus(b, s.id)
+				if err == nil && status != 0 && status != 20000000 {
+					fail(fmt.Sprintf("火山引擎结束会话（服务码 %d）", status))
+				} else {
+					fail(fmt.Sprintf("火山引擎结束会话（事件 %d）", ev))
+				}
 				return
 			}
 		}

@@ -40,6 +40,7 @@ type hub struct {
 	pairMu        sync.Mutex
 	wa            *wa.Client
 	phone         *mc.Client
+	transport     transportMonitor
 	directory     *directory
 }
 type event struct {
@@ -77,7 +78,8 @@ func serve(dir string) (string, error) {
 		conn.Close()
 		return "", e
 	}
-	h := &hub{wa: w, phone: mc.NewClient(w), directory: book}
+	h := &hub{wa: w, directory: book}
+	h.phone = mc.NewClient(w, h.transport.option())
 	l, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
 		conn.Close()
@@ -234,12 +236,15 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 	var probe pendingSpeechTest
 	var progress outboundProgress
 	var deadline <-chan time.Time
-	var pendingTranslation <-chan callSpeechPair
+	var reconnectDeadline <-chan time.Time
+	var pendingTranslation <-chan callSpeechDirection
 	var speechKey string
 	var callLanguageSetting callLanguage
 	var incomingPCM chan []byte
 	var translated *frameSource
 	callEvents := make(chan event, 8)
+	transportFailures, stopTransport := h.transport.listen()
+	defer stopTransport()
 	signal := func(kind, reason string) {
 		select {
 		case callEvents <- event{kind, reason}:
@@ -247,8 +252,8 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 		}
 	}
 	var failOnce sync.Once
-	failTranslation := func() {
-		failOnce.Do(func() { signal("translationFailed", "") })
+	failTranslation := func(detail string) {
+		failOnce.Do(func() { signal("translationFailed", detail) })
 	}
 	defer func() {
 		cancel()
@@ -350,24 +355,44 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 		var msg message
 		select {
 		case msg = <-incoming:
-		case <-deadline:
-			if progress.canSend() {
-				deadline = nil
-				notify("status", "尚未收到对方语音。你可以先说话，并请对方检查麦克风。")
-				continue
+		case failure := <-transportFailures:
+			if call != nil && failure.callID == call.ID() && call.State() != mc.CallPhaseEnded {
+				notify("ended", failure.reason)
+				return
 			}
+			continue
+		case <-reconnectDeadline:
+			reconnectDeadline = nil
+			if !h.wa.IsConnected() || !h.wa.IsLoggedIn() {
+				notify("ended", "WhatsApp 信令连接中断后未能恢复，通话已结束。")
+				return
+			}
+			continue
+		case <-deadline:
 			notify("ended", progress.timeoutText())
 			return
 		case result := <-pendingTranslation:
-			pendingTranslation = nil
-			out, in = result.out, result.in
+			label := callLanguageSetting.Name + " → 普通话"
+			if result.outgoing {
+				label = "普通话 → " + callLanguageSetting.Name
+			}
 			if result.err != nil {
-				notify("error", "接通后无法启动翻译："+result.err.Error())
+				notify("error", "对方已接听，但 "+label+" 翻译未能启动。"+result.err.Error())
 				return
 			}
-			in.input = incomingPCM
-			out.run(ctx, translated.push, func(s string) { notify("out", s) }, failTranslation)
-			in.run(ctx, func(b []byte) { send(websocket.MessageBinary, append([]byte{1}, b...)) }, func(s string) { notify("in", s) }, failTranslation)
+			failed := func(detail string) { failTranslation(label + "：" + detail) }
+			if result.outgoing {
+				out = result.session
+				out.run(ctx, translated.push, func(s string) { notify("out", s) }, failed)
+			} else {
+				in = result.session
+				in.input = incomingPCM
+				in.run(ctx, func(b []byte) { send(websocket.MessageBinary, append([]byte{1}, b...)) }, func(s string) { notify("in", s) }, failed)
+			}
+			if out == nil || in == nil {
+				continue
+			}
+			pendingTranslation = nil
 			progress.translationReady = true
 			if progress.markLive(notify) {
 				deadline = nil
@@ -381,12 +406,12 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 				notify("ended", progress.endText(ev.Text))
 				return
 			case "translationFailed":
-				notify("error", "翻译连接中断或音频积压，本次通话已结束")
+				notify("error", ev.Text+"，本次通话已结束。")
 				return
 			case "accepted", "media":
 				if progress.accept(ev.Kind == "media", notify) {
 					deadline = time.After(mediaWait)
-					pendingTranslation = connectCallSpeech(ctx, speechKey, callLanguageSetting)
+					pendingTranslation = connectCallSpeech(ctx, astEndpoint, speechKey, callLanguageSetting)
 					speechKey = ""
 				}
 				if progress.markLive(notify) {
@@ -402,6 +427,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 				}
 				continue
 			case *events.Connected:
+				reconnectDeadline = nil
 				revoked = false
 				notify("account", account())
 				notify("linked", "WhatsApp 已连接")
@@ -412,6 +438,15 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 			default:
 				if account() != "" && !revoked {
 					notify("offline", "WhatsApp 连接中断，可查看已同步的联系人")
+				}
+				if _, transient := e.(*events.Disconnected); transient && call != nil {
+					// The media relay has its own connection. Give the WhatsApp
+					// client time to reconnect its signaling WebSocket.
+					if reconnectDeadline == nil {
+						reconnectDeadline = time.After(30 * time.Second)
+						notify("status", "WhatsApp 信令连接暂时中断，正在等待恢复。")
+					}
+					continue
 				}
 			}
 			if _, online := e.(*events.Connected); !online && call != nil {
@@ -531,7 +566,7 @@ func (h *hub) session(parent context.Context, ws *websocket.Conn) {
 				signal("media", "")
 			}
 			incomingPCM = make(chan []byte, int(mediaWait/time.Millisecond)*mc.SampleRate/(1000*mc.FrameSamples))
-			translated = attachCallMedia(c, video, incomingPCM, failTranslation, notify, send)
+			translated = attachCallMedia(c, video, incomingPCM, func() { failTranslation("接收对方语音的缓冲区已满") }, notify, send)
 			notify("dialing", "呼叫邀请已发出，等待对方设备回执")
 			go h.directory.remember(owner, []chatRow{{jid: target, last: time.Now().Unix()}})
 		default:

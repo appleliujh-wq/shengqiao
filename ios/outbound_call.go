@@ -59,8 +59,10 @@ func (p *outboundProgress) markLive(notify func(string, string)) bool {
 
 func (p *outboundProgress) timeoutText() string {
 	switch {
+	case p.accepted && !p.mediaReady:
+		return "对方已接听，但 WhatsApp 语音线路未确认连通，等待超时。"
 	case p.accepted:
-		return "已接听，但语音线路或翻译未能就绪，通话已结束。"
+		return "对方已接听且已收到语音，但双向翻译未能及时就绪，通话已结束。"
 	case p.deviceReplied:
 		return "已收到对方设备回执，等待接听超时，通话已结束。"
 	default:
@@ -83,6 +85,8 @@ func (p *outboundProgress) endText(reason string) string {
 		return p.timeoutText()
 	}
 	switch {
+	case p.accepted && !p.mediaReady:
+		return "对方已接听，通话在收到第一段 WhatsApp 语音前结束。"
 	case p.accepted:
 		return "通话已结束。"
 	case p.deviceReplied:
@@ -92,28 +96,29 @@ func (p *outboundProgress) endText(reason string) string {
 	}
 }
 
-type callSpeechPair struct {
-	out, in *speech
-	err     error
+type callSpeechDirection struct {
+	outgoing bool
+	session  *speech
+	err      error
 }
 
-// The session owns any pair received on the channel. If it exits during setup,
-// the producer releases the provider sessions itself.
-func connectCallSpeech(ctx context.Context, key string, language callLanguage) <-chan callSpeechPair {
-	result := make(chan callSpeechPair)
-	go func() {
-		out, in, err := openSpeechPair(ctx, astEndpoint, key, language)
+// Each direction can begin its paced upload as soon as the provider admits
+// it, even if the other direction is still negotiating. The receiver owns
+// delivered sockets; cancellation closes any socket it never received.
+func connectCallSpeech(ctx context.Context, endpoint, key string, language callLanguage) <-chan callSpeechDirection {
+	result := make(chan callSpeechDirection)
+	open := func(from, to string) {
+		s, err := openSpeech(ctx, endpoint, key, from, to)
 		select {
-		case result <- callSpeechPair{out, in, err}:
+		case result <- callSpeechDirection{from == "zh", s, err}:
 		case <-ctx.Done():
-			if out != nil {
-				out.conn.CloseNow()
-			}
-			if in != nil {
-				in.conn.CloseNow()
+			if s != nil {
+				s.conn.CloseNow()
 			}
 		}
-	}()
+	}
+	go open("zh", language.Code)
+	go open(language.Code, "zh")
 	return result
 }
 

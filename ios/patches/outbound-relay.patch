@@ -1,0 +1,74 @@
+--- a/engine.go
++++ b/engine.go
+@@ -768 +768,6 @@
+-	m.relay = rd
++	// Metadata can arrive before the relay allocation. Starting on that update
++	// spends the direct caller's only media startup attempt. Keep the previous
++	// allocation until the endpoint selected by the SDK has its own token and key.
++	if m.group || m.direction != CallDirectionOutgoing || completeOutgoingRelay(rd) {
++		m.relay = rd
++	}
+@@ -786,0 +792,6 @@
++}
++
++func completeOutgoingRelay(rd *relayData) bool {
++	ep := getMediaRelayEndpoint(rd, false)
++	return ep != nil && len(ep.addresses) > 0 && len(rd.relayKeyASCII) > 0 &&
++		ep.tokenID < uint32(len(rd.relayTokens)) && len(rd.relayTokens[ep.tokenID]) > 0
+--- /dev/null
++++ b/shengqiao_outbound_relay_test.go
+@@ -0,0 +1,54 @@
++package meowcaller
++
++import (
++	"testing"
++
++	waBinary "github.com/polymorfa/hypermeow/binary"
++)
++
++func TestShengqiaoOutgoingRelayUpdate(t *testing.T) {
++	eng, call := testEngineWithOutgoingCall()
++	state := eng.calls[call.ID()]
++	// Leave the call key unset. This exercises real relay events without opening a socket.
++	key := waBinary.Node{Tag: "key", Content: []byte("test-key")}
++	token := waBinary.Node{Tag: "token", Attrs: waBinary.Attrs{"id": "1"}, Content: []byte("test-token")}
++	emptyToken := waBinary.Node{Tag: "token", Attrs: token.Attrs, Content: []byte{}}
++	otherToken := waBinary.Node{Tag: "token", Attrs: waBinary.Attrs{"id": "2"}, Content: []byte("other")}
++	endpoint := waBinary.Node{
++		Tag: "te2", Attrs: waBinary.Attrs{"token_id": "1", "auth_token_id": "1"},
++		Content: []byte{192, 0, 2, 1, 0x01, 0xbb},
++	}
++	update := func(children ...waBinary.Node) {
++		eng.onRelay(call.ID(), &waBinary.Node{Tag: "relay", Content: children})
++	}
++
++	for name, fields := range map[string][]waBinary.Node{
++		"metadata only": {}, "missing key": {endpoint, token}, "missing endpoint": {key, token},
++		"missing selected token": {key, endpoint, otherToken}, "empty selected token": {key, endpoint, emptyToken},
++	} {
++		update(fields...)
++		if state.relay != nil {
++			t.Fatalf("%s became eligible to start outgoing media", name)
++		}
++	}
++	update(endpoint, key, token)
++	ready := state.relay
++	if ready == nil || getMediaRelayEndpoint(ready, false).tokenID != 1 {
++		t.Fatal("complete allocation did not preserve the selected endpoint")
++	}
++	update(endpoint)
++	if state.relay != ready {
++		t.Fatal("late partial update discarded the complete allocation")
++	}
++
++	state.direction = CallDirectionIncoming
++	update(endpoint)
++	if state.relay == ready || len(state.relay.relayKeyASCII) != 0 {
++		t.Fatal("incoming relay handling changed")
++	}
++	state.direction, state.group = CallDirectionOutgoing, true
++	update(key)
++	if string(state.relay.relayKeyASCII) != "test-key" || len(state.relay.endpoints) != 0 {
++		t.Fatal("group relay handling changed")
++	}
++}

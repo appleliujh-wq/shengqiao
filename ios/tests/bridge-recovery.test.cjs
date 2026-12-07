@@ -109,6 +109,14 @@ test('reloading the same history entry restores the bridge credential after its 
   assert.equal(reloaded.get('callName').textContent, customer.name);
 });
 
+test('the header reads the installed native bundle version and build', () => {
+  const agent = {userAgent:'Mozilla/5.0 AppleWebKit/605.1.15 ShengqiaoIOS/9.8.7-123'};
+  const page = openPage('#' + ticket, null, {navigator:agent});
+  assert.equal(page.get('appVersion').textContent, 'v9.8.7 (123)');
+  assert.equal(page.get('appVersion').hidden, false);
+  assert.equal(openPage('#' + ticket).get('appVersion').textContent, '');
+});
+
 test('offline contacts remain visible only for the current account', () => {
   const page = openPage('#' + ticket);
   openCustomer(page);
@@ -159,6 +167,20 @@ test('checking both translation directions works before pairing, and changing se
   assert.equal(page.commands.some(c => c.cmd === 'pair' || c.cmd === 'dial'), false);
 });
 
+test('a local socket interruption is independent of a completed or pending model check', () => {
+  for (const completed of [true,false]) {
+    const page = openPage('#' + ticket);
+    openCustomer(page);
+    page.get('testSpeech').onclick();
+    const probe = page.commands.at(-1);
+    if (completed) page.emit('speechTest', {id:probe.id,language:'ar',done:true,out:{state:'ok'},in:{state:'ok'}});
+    page.socket.close();
+    assert.match(page.get('connectionNote').textContent, /声桥连接中断/);
+    assert.match(page.get('serviceStatus').textContent, completed ? /上次双向测试通过/ : /尚未测试/);
+    assert.doesNotMatch(page.get('callServiceStatus').textContent, /中断|失败/);
+  }
+});
+
 test('submitting a call keeps microphone frames local until the peer has accepted and translation is ready', async () => {
   let capture, stopped = false;
   const node = () => ({ connect() {}, disconnect() {} });
@@ -184,11 +206,13 @@ test('submitting a call keeps microphone frames local until the peer has accepte
   ]) {
     page.emit(kind, {text});
     assert.equal(page.get('status').textContent, text);
+    assert.equal(page.get('callServiceStatus').textContent, '火山同传 · 本次双向翻译预检通过');
     capture.onaudioprocess(sample);
     assert.equal(page.commands.at(-1).cmd, 'dial');
     assert.equal(page.get('captions').hidden, true);
   }
   page.emit('sendReady', {text:'对方已接听，翻译已就绪，可以先说话'});
+  assert.equal(page.get('callServiceStatus').textContent, '火山同传 · 本次双向翻译已就绪');
   assert.equal(page.get('captions').hidden, false);
   capture.onaudioprocess(sample);
   assert.equal(page.commands.at(-1)[0], 1);
@@ -212,4 +236,18 @@ test('submitting a call keeps microphone frames local until the peer has accepte
   assert.equal(page.get('captions').hidden, true);
   assert.equal(page.get('audio').disabled, false);
   assert.equal(stopped, true);
+
+  await page.get('audio').onclick();
+  page.emit('accepted', {text:'对方已接听，正在连接'});
+  page.emit('offline', {text:'WhatsApp 连接中断'});
+  assert.equal(page.commands.some(c => c.cmd === 'end'), false);
+  assert.equal(page.get('hangup').hidden, false);
+  page.emit('ended', {text:'已接听，语音线路建立失败。'});
+  assert.equal(page.get('status').textContent, '已接听，语音线路建立失败。');
+
+  page.emit('linked', {text:'WhatsApp 已连接'});
+  await page.get('audio').onclick();
+  page.emit('sendReady', {text:'翻译已就绪'});
+  page.socket.close();
+  assert.equal(page.get('status').textContent, '对方已接听，翻译已就绪，尚未收到对方语音。声桥本机连接中断，通话已结束。');
 });

@@ -40,15 +40,23 @@ func TestCustomerLanguageSessions(t *testing.T) {
 			defer server.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			out, in, err := openSpeechPair(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), "test", language)
-			if err != nil {
-				t.Fatal(err)
+			directions := connectCallSpeech(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), "test", language)
+			for i := 0; i < 2; i++ {
+				select {
+				case result := <-directions:
+					if result.err != nil {
+						t.Fatal(result.err)
+					}
+					defer result.session.conn.CloseNow()
+				case <-ctx.Done():
+					t.Fatal("translation startup did not complete")
+				}
 			}
-			defer out.conn.CloseNow()
-			defer in.conn.CloseNow()
 			outOpts := field(6, join(str(1, "s2s"), str(2, "zh"), str(3, code)))
 			inOpts := field(6, join(str(1, "s2s"), str(2, code), str(3, "zh"), str(4, "zh_female_vv_uranus_bigtts"), str(8, "seed-tts-2.0")))
-			if !bytes.Contains(<-starts, outOpts) || !bytes.Contains(<-starts, inOpts) {
+			first, second := <-starts, <-starts
+			if !(bytes.Contains(first, outOpts) && bytes.Contains(second, inOpts)) &&
+				!(bytes.Contains(first, inOpts) && bytes.Contains(second, outOpts)) {
 				t.Fatal("incorrect speech session directions")
 			}
 		})

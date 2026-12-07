@@ -14,6 +14,7 @@ header,.row,.line,.actions { display:flex; align-items:center; gap:10px; }
 header,.line { justify-content:space-between }
 header { min-height:52px; margin-bottom:18px; border-bottom:1px solid var(--line); padding-bottom:10px }
 .brand { display:flex; align-items:center; gap:8px; font-size:18px; font-weight:750; letter-spacing:.04em }
+.brand small { font-size:13px; font-weight:500; letter-spacing:normal; color:var(--muted) }
 .mark { height:21px; display:flex; align-items:center; gap:3px }
 .mark i { width:4px; height:10px; border-radius:3px; background:var(--teal) }
 .mark i:nth-child(2) { height:21px }.mark i:nth-child(3) { height:15px }
@@ -64,7 +65,7 @@ details summary { color:var(--teal); font-weight:600; cursor:pointer; min-height
 </style>
 </head>
 <body><main>
-<header><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>声桥</div><button id="accountLink">连接设置</button></header>
+<header><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>声桥 <small id="appVersion" hidden></small></div><button id="accountLink">连接设置</button></header>
 <div id="connectionBar" class="line" hidden><p id="connectionNote" class="small" role="status"></p><button id="reconnect" hidden>重新连接</button></div>
 <section id="home">
   <h1>通话联系人</h1>
